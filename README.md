@@ -58,6 +58,10 @@ menu and the project never disagree.
 - **Auto-discovery**: drop a project with `deploy/local/docker-compose.yml` into your projects
   folder and it appears in the menu.
 
+The project menu (here, a stack with a webhook bot):
+
+![Project menu](docs/project-menu.png)
+
 ## Requirements
 
 - Linux, WSL2 or macOS. It is developed and used daily on WSL2. Plain Linux should work, and
