@@ -4,22 +4,9 @@
 
 A terminal menu for the local Docker Compose stacks of all your projects: see what is running,
 start and stop stacks, open their URLs, tail logs, get a shell, and expose a Telegram bot webhook
-from behind NAT. One file, no installation beyond [`uv`](https://docs.astral.sh/uv/).
+from behind NAT. One Python file; all you need is [`uv`](https://docs.astral.sh/uv/).
 
-```
-Local stacks
-┏━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
-┃ Project    ┃ State        ┃     Services ┃ Links (click)                        ┃
-┡━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
-│ shop       │ ● up         │          4/4 │ Site · Admin · Swagger · Mailpit     │
-│ blog       │ ○ stopped    │ 0/3 +bot 0/1 │ Front · API · Health                 │
-│ crm        │ ◐ partial    │          2/3 │ App · Admin                          │
-└────────────┴──────────────┴──────────────┴──────────────────────────────────────┘
-shared infra: postgres  redis  rabbitmq  minio
-```
-
-> The interface is currently in Russian. Translation is on the roadmap. Commands, labels and
-> config keys are in English.
+![Overview table](docs/overview.svg)
 
 ## Why
 
@@ -41,9 +28,9 @@ menu and the project never disagree.
 
 ## Features
 
-- **Overview table**: the state of every stack (up / partial / stopped), its services and its
-  links. Links are clickable in the terminal (Ctrl+click in Windows Terminal, iTerm2, GNOME
-  Terminal and others), so you can open them without entering the project.
+- **Overview table**: the state of every stack (up / partial / stopped), its services, uptime,
+  failing healthchecks and its links. Links are clickable in the terminal (Ctrl+click in Windows
+  Terminal, iTerm2, GNOME Terminal and others), so you can open them without entering the project.
 - **Per-project menu**: up, up with bots, rebuild, stop, restart a service, logs, shell, run
   the project's `init.sh`, open links.
 - **Smart rebuild**: on `up`, devmenu rebuilds only the images whose Dockerfile or dependency
@@ -60,7 +47,7 @@ menu and the project never disagree.
 
 The project menu (here, a stack with a webhook bot):
 
-![Project menu](docs/project-menu.png)
+![Project menu](docs/project-menu.svg)
 
 ## Requirements
 
@@ -68,7 +55,7 @@ The project menu (here, a stack with a webhook bot):
   macOS is untested.
 - Docker with the Compose v2 plugin (`docker compose`).
 - [`uv`](https://docs.astral.sh/uv/). It downloads Python 3.12+ and the three dependencies
-  (questionary, rich, pyyaml) the first time devmenu runs. You don't install anything globally.
+  (questionary, rich, pyyaml) on its own. You don't install anything globally.
 
 ## Installation
 
@@ -76,11 +63,11 @@ The project menu (here, a stack with a webhook bot):
 # 1. uv (skip if you already have it)
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# 2. devmenu
-git clone https://github.com/kevinblo/devmenu.git ~/devmenu
+# 2. devmenu as a uv tool: puts `devmenu` into ~/.local/bin
+uv tool install git+https://github.com/kevinblo/devmenu
 
-# 3. First-time setup: projects folder, shared infrastructure, `devmenu` command in ~/.local/bin
-~/devmenu/devmenu init
+# 3. First-time setup: projects folder, shared infrastructure
+devmenu init
 ```
 
 `devmenu init` asks for:
@@ -90,17 +77,22 @@ git clone https://github.com/kevinblo/devmenu.git ~/devmenu
 3. the compose file of your **shared infrastructure** (Postgres, Redis …), if you have one, and which
    of its services must be up before a stack starts.
 
-It writes `~/.config/devmenu/config.yml` and offers to link `~/.local/bin/devmenu`. Running
-`devmenu` without a config offers the same setup.
+It writes `~/.config/devmenu/config.yml`. Running `devmenu` without a config offers the same setup.
 
-To update: `git -C ~/devmenu pull`. To uninstall: `rm ~/.local/bin/devmenu`, then delete the
-folder and `~/.config/devmenu`.
+To update: `uv tool upgrade devmenu`. To uninstall: `uv tool uninstall devmenu`, then delete
+`~/.config/devmenu` and `~/.local/state/devmenu`.
+
+**From a git checkout** (to hack on it): `git clone https://github.com/kevinblo/devmenu.git ~/devmenu`,
+then `~/devmenu/devmenu init`. `devmenu.py` is a [PEP 723](https://peps.python.org/pep-0723/) script,
+so `uv` fetches Python and the dependencies on the first run; `init` offers to link
+`~/.local/bin/devmenu` to it. Update with `git -C ~/devmenu pull`.
 
 ## Usage
 
 ```
 devmenu                         interactive menu
 devmenu init                    first-time setup
+devmenu doctor                  check Docker, the config and every project
 devmenu status                  overview table
 devmenu up <project>            start a stack (--bots, --build, --no-tunnel)
 devmenu down <project>          stop a stack
@@ -114,6 +106,7 @@ devmenu tunnel <project> [stop] webhook tunnel for a Telegram bot
 [`config.example.yml`](config.example.yml):
 
 ```yaml
+lang: en                                        # en or ru; default: $DEVMENU_LANG, then your locale
 projects_dir: ~/projects
 compose_path: deploy/local/docker-compose.yml   # where the stack lives inside a project
 # projects:                  # omit to auto-discover (<projects_dir>/*/ and one level deeper)
@@ -171,7 +164,8 @@ Rules:
 - **Profiles**: any service with `profiles:` counts as a bot and is not started by default.
 - **`init.sh`** next to the compose file (executable and idempotent: databases, buckets, seed data,
   `.env` generation) adds an "Init" menu item.
-- Check the result with `devmenu status`. A broken compose file shows its error in the table.
+- Check the result with `devmenu doctor`: it reports a broken compose file, a missing `name:`, a
+  missing external network, ports shared by two projects and malformed labels.
 
 ## Telegram webhook tunnel
 
@@ -183,14 +177,17 @@ labels:
   devmenu.webhook: "/path/to/webhook|TOKEN_VARIABLE[|SECRET_VARIABLE]"
 ```
 
-and the service must publish a port. On `up` (or from the menu, or with `devmenu tunnel <project>`)
+and the service must publish a port. A stack with several webhook bots gives each one its own label:
+`devmenu.webhook.support`, `devmenu.webhook.admin` … (any suffix; the paths must differ). On `up` (or from the menu, or with `devmenu tunnel <project>`)
 devmenu then:
 
-1. reads the bot token from the service's environment and shows the bot's username and its current
-   webhook;
-2. starts a separate compose project, `devmenu-tunnel-<stack>`:
+1. reads each bot's token from its service's environment and shows the bot's username and its
+   current webhook;
+2. starts a separate compose project, `devmenu-tunnel-<stack>`, generated in
+   `~/.local/state/devmenu/tunnel/<stack>/` (the nginx config there holds the secret and is `0600`):
    **cloudflared** (quick tunnel, `*.trycloudflare.com`) → **nginx gateway** → the published port;
-3. waits until the new hostname resolves, then calls `setWebhook` with a `secret_token`.
+3. waits until the gateway answers through the tunnel, then calls `setWebhook` with a
+   `secret_token` for every bot.
 
 The gateway lets through **only** `POST` requests to the webhook path that carry the right
 `X-Telegram-Bot-Api-Secret-Token`. Everything else gets 403 or 404, so your local admin panel is
@@ -201,10 +198,29 @@ Safety: a bot has exactly one webhook, so pointing a production bot at your lapt
 production down. If the current webhook is not a devmenu tunnel, devmenu warns in red and
 defaults to "no", even without a terminal. Use a separate test bot locally.
 
-Notes: the URL changes every time the tunnel starts, and devmenu re-registers the webhook.
+Notes: a quick tunnel's URL changes every time it starts, and devmenu re-registers the webhook.
 `down` stops the tunnel but keeps the webhook, so Telegram queues updates until the next `up`. After
 a Docker restart, start the tunnel again: it uses `restart: "no"` on purpose, because a silently
 restarted tunnel would get a new URL that Telegram doesn't know.
+
+### Fixed address: a named tunnel
+
+If you have a domain on Cloudflare, a named tunnel gives a stable hostname:
+
+1. Cloudflare dashboard → Zero Trust → Networks → Tunnels → *Create a tunnel* (cloudflared).
+2. Add a *public hostname*, e.g. `bots.example.com`, with the service `http://gate:80`
+   (`gate` is the gateway container next to cloudflared).
+3. Save the tunnel token to a file readable only by you and add to the config:
+
+   ```yaml
+   tunnel:
+     hostname: bots.example.com
+     token_file: ~/.config/devmenu/tunnel-token   # or export DEVMENU_TUNNEL_TOKEN
+   ```
+
+The token reaches cloudflared as the `TUNNEL_TOKEN` environment variable, so `docker inspect` on that
+container shows it. One hostname serves one stack at a time: devmenu refuses to start a second one
+until you stop the first.
 
 ## Design notes
 
@@ -223,6 +239,24 @@ restarted tunnel would get a new URL that Telegram doesn't know.
 - **Workers are not restarted automatically** after code changes. Use "Restart service".
 - **Without a terminal** (cron, pipes, `! devmenu …` inside an AI coding assistant) yes/no
   questions take their default answer and print it. Dangerous questions default to "no".
+
+## Development
+
+```bash
+uv run --group dev pytest        # unit tests; tests/test_compose.py also needs docker compose
+uv run --group dev ruff check .
+```
+
+User-facing messages are written in English inside `tr("…")`, and the `RU` dictionary in `devmenu.py`
+holds their Russian translations. `tests/test_i18n.py` fails when a message has no translation
+or the `{placeholders}` differ, so keep each `tr()` argument a single string literal.
+The screenshots in `docs/` are generated from the real drawing code and made-up projects:
+run `scripts/screenshots.py` after changing the table or the menu.
+The dependencies are listed twice, in the PEP 723 header of `devmenu.py` and in `pyproject.toml`:
+change both.
+
+Maintainers publish to GitHub with `scripts/publish.sh "message"`: see the comment at its top for why
+it is a snapshot and not a push.
 
 ## License
 

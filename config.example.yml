@@ -1,6 +1,9 @@
 # devmenu settings. Copy to ~/.config/devmenu/config.yml (or run `devmenu init`).
 # Another location: DEVMENU_CONFIG=/path/to/config.yml. Every key is optional.
 
+# Interface language: en or ru. Default: the DEVMENU_LANG variable, then your locale (LANG).
+# lang: en
+
 # Folder with your projects.
 projects_dir: ~/projects
 
@@ -20,3 +23,10 @@ compose_path: deploy/local/docker-compose.yml
 # shared:
 #   compose: ~/docker-compose.yaml
 #   containers: [postgres, redis, rabbitmq, minio]          # service names in that compose file
+
+# Webhook tunnel with a fixed address (a Cloudflare named tunnel) instead of a new
+# *.trycloudflare.com URL on every start. Setup: README, “Fixed address: a named tunnel”.
+# One hostname serves one stack at a time.
+# tunnel:
+#   hostname: bots.example.com
+#   token_file: ~/.config/devmenu/tunnel-token     # or the DEVMENU_TUNNEL_TOKEN variable

@@ -1,0 +1,24 @@
+# Fixture for tests/test_compose.py: only `docker compose config` runs on it, nothing is started.
+name: devmenu-test-shop
+
+services:
+  web:
+    image: nginx:1.30-alpine
+    ports: ["${WEB_PORT:-18765}:80"]
+    labels:
+      devmenu.link.02: "Admin (staff only)|http://localhost:${WEB_PORT:-18765}/admin/"
+      devmenu.link.01: "Site|http://localhost:${WEB_PORT:-18765}/"
+  bot:
+    image: nginx:1.30-alpine
+    profiles: [bot]
+    ports: ["18766:80"]
+    environment:
+      TELEGRAM_BOT_TOKEN: "123:abc"
+    labels:
+      devmenu.webhook: "/hook|TELEGRAM_BOT_TOKEN"
+  bot2:
+    image: nginx:1.30-alpine
+    profiles: [bot]
+    ports: ["18767:80"]
+    labels:
+      devmenu.webhook.second: "/hook|TOKEN"
