@@ -1,0 +1,225 @@
+# devmenu
+
+**English** · [Русский](README.ru.md)
+
+A terminal menu for the local Docker Compose stacks of all your projects: see what is running,
+start and stop stacks, open their URLs, tail logs, get a shell, and expose a Telegram bot webhook
+from behind NAT. One file, no installation beyond [`uv`](https://docs.astral.sh/uv/).
+
+```
+Local stacks
+┏━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ Project    ┃ State        ┃     Services ┃ Links (click)                        ┃
+┡━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
+│ shop       │ ● up         │          4/4 │ Site · Admin · Swagger · Mailpit     │
+│ blog       │ ○ stopped    │ 0/3 +bot 0/1 │ Front · API · Health                 │
+│ crm        │ ◐ partial    │          2/3 │ App · Admin                          │
+└────────────┴──────────────┴──────────────┴──────────────────────────────────────┘
+shared infra: postgres  redis  rabbitmq  minio
+```
+
+> The interface is currently in Russian. Translation is on the roadmap. Commands, labels and
+> config keys are in English.
+
+## Why
+
+When you work on a dozen projects, each with its own `docker-compose.yml`, the same chores come
+back every day:
+
+- *Which stacks are running, and on which ports?* You end up keeping a list of ports and URLs in
+  your head or in a note that is always out of date.
+- *`git pull` brought a new dependency, and the container crashes on import.* You have to
+  remember which image to rebuild. Rebuilding everything blindly can take half an hour.
+- *Every project needs Postgres or Redis.* Running a separate database per stack eats memory, so you
+  share one, and then you have to check that it is up before starting a stack.
+- *A Telegram bot that uses webhooks cannot be tested locally* because Telegram cannot reach
+  `localhost` behind NAT.
+
+devmenu takes care of these chores without a central registry to maintain. **Each project's own
+compose file is the source of truth.** Ports, links and bot settings live there as labels, so the
+menu and the project never disagree.
+
+## Features
+
+- **Overview table**: the state of every stack (up / partial / stopped), its services and its
+  links. Links are clickable in the terminal (Ctrl+click in Windows Terminal, iTerm2, GNOME
+  Terminal and others), so you can open them without entering the project.
+- **Per-project menu**: up, up with bots, rebuild, stop, restart a service, logs, shell, run
+  the project's `init.sh`, open links.
+- **Smart rebuild**: on `up`, devmenu rebuilds only the images whose Dockerfile or dependency
+  files (`requirements*.txt`, `package*.json`, `*.lock`, `composer.*`, `go.*` …) changed. Code
+  is expected to be mounted as a volume, so code changes never trigger a rebuild.
+- **Checks before `up`**: is the shared infrastructure running (offers to start it), and are the
+  stack's ports free (says which container or process holds them)?
+- **Bots on demand**: services with `profiles: [bot]` don't start by default. Start them with
+  "Up with bots" or `--bots`.
+- **Webhook tunnel for Telegram bots**: a public HTTPS URL through a Cloudflare quick tunnel
+  (no account needed), a filtering gateway, and an automatic `setWebhook`.
+- **Auto-discovery**: drop a project with `deploy/local/docker-compose.yml` into your projects
+  folder and it appears in the menu.
+
+## Requirements
+
+- Linux, WSL2 or macOS. It is developed and used daily on WSL2. Plain Linux should work, and
+  macOS is untested.
+- Docker with the Compose v2 plugin (`docker compose`).
+- [`uv`](https://docs.astral.sh/uv/). It downloads Python 3.12+ and the three dependencies
+  (questionary, rich, pyyaml) the first time devmenu runs. You don't install anything globally.
+
+## Installation
+
+```bash
+# 1. uv (skip if you already have it)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# 2. devmenu
+git clone https://github.com/kevinblo/devmenu.git ~/devmenu
+
+# 3. First-time setup: projects folder, shared infrastructure, `devmenu` command in ~/.local/bin
+~/devmenu/devmenu init
+```
+
+`devmenu init` asks for:
+
+1. your **projects folder**, and shows the projects it finds there;
+2. whether to **auto-discover** projects on every run or keep a fixed list;
+3. the compose file of your **shared infrastructure** (Postgres, Redis …), if you have one, and which
+   of its services must be up before a stack starts.
+
+It writes `~/.config/devmenu/config.yml` and offers to link `~/.local/bin/devmenu`. Running
+`devmenu` without a config offers the same setup.
+
+To update: `git -C ~/devmenu pull`. To uninstall: `rm ~/.local/bin/devmenu`, then delete the
+folder and `~/.config/devmenu`.
+
+## Usage
+
+```
+devmenu                         interactive menu
+devmenu init                    first-time setup
+devmenu status                  overview table
+devmenu up <project>            start a stack (--bots, --build, --no-tunnel)
+devmenu down <project>          stop a stack
+devmenu links <project>         print links;  devmenu open <project> — open them all
+devmenu tunnel <project> [stop] webhook tunnel for a Telegram bot
+```
+
+## Configuration
+
+`~/.config/devmenu/config.yml` (or the path in `$DEVMENU_CONFIG`). Every key is optional. See
+[`config.example.yml`](config.example.yml):
+
+```yaml
+projects_dir: ~/projects
+compose_path: deploy/local/docker-compose.yml   # where the stack lives inside a project
+# projects:                  # omit to auto-discover (<projects_dir>/*/ and one level deeper)
+#   - {name: shop, path: shop}
+#   - {name: blog, path: blog/blog-backend}
+shared:
+  compose: ~/docker-compose.yaml
+  containers: [postgres, redis]                 # service names in that compose file
+```
+
+## Adding a project
+
+Create `deploy/local/docker-compose.yml` in the project. devmenu reads nothing else.
+
+```yaml
+name: shop-local                   # required and unique: devmenu finds the stack's containers by it
+
+services:
+  backend:
+    build: ../..                   # images with build: are rebuilt when dependencies change
+    env_file: [backend.env]
+    volumes:
+      - ../..:/app                 # mount the code: edits need no rebuild
+    ports:
+      - "${BACKEND_PORT:-10100}:8000"   # a port from the project's own range, overridable in .env
+    networks: [default, shared]
+    labels:
+      devmenu.link.01: "Site|http://localhost:${BACKEND_PORT:-10100}/"
+      devmenu.link.02: "Admin|http://localhost:${BACKEND_PORT:-10100}/admin/"
+
+  bot:
+    profiles: [bot]                # not started by a plain `up`
+    build: ../../bot
+    env_file: [bot.env]
+    # Webhook bot (not polling)? Publish a port and add:
+    # ports: ["${BOT_PORT:-10102}:80"]
+    # labels:
+    #   devmenu.webhook: "/webhook|TELEGRAM_BOT_TOKEN|TELEGRAM_WEBHOOK_SECRET"
+
+networks:
+  shared:                          # network of your shared infrastructure
+    external: true
+    name: infra_shared
+```
+
+Rules:
+
+- **`name:` is required.** Without it Compose names the project after its folder. That folder is
+  `local` for every project, so the stacks would overwrite each other.
+- **Links**: `devmenu.link.<NN>: "Title|URL"` on any service, sorted by `NN`. Keep the titles short:
+  the table cuts long titles at the first word and drops anything in brackets. `${VAR:-default}` is
+  expanded by `docker compose config`, so the link uses the same port as `ports:`.
+- **Ports**: give each project its own range (`101xx`, `102xx` …) and publish ports through a variable
+  with a default. Port conflicts are checked before `up`.
+- **Profiles**: any service with `profiles:` counts as a bot and is not started by default.
+- **`init.sh`** next to the compose file (executable and idempotent: databases, buckets, seed data,
+  `.env` generation) adds an "Init" menu item.
+- Check the result with `devmenu status`. A broken compose file shows its error in the table.
+
+## Telegram webhook tunnel
+
+A polling bot (for example aiogram's `start_polling`) works behind NAT without any help. A
+webhook bot needs a public HTTPS URL. Mark its service with:
+
+```yaml
+labels:
+  devmenu.webhook: "/path/to/webhook|TOKEN_VARIABLE[|SECRET_VARIABLE]"
+```
+
+and the service must publish a port. On `up` (or from the menu, or with `devmenu tunnel <project>`)
+devmenu then:
+
+1. reads the bot token from the service's environment and shows the bot's username and its current
+   webhook;
+2. starts a separate compose project, `devmenu-tunnel-<stack>`:
+   **cloudflared** (quick tunnel, `*.trycloudflare.com`) → **nginx gateway** → the published port;
+3. waits until the new hostname resolves, then calls `setWebhook` with a `secret_token`.
+
+The gateway lets through **only** `POST` requests to the webhook path that carry the right
+`X-Telegram-Bot-Api-Secret-Token`. Everything else gets 403 or 404, so your local admin panel is
+not exposed to the internet. The secret is random unless the third label field names a variable:
+use that if your app checks the secret itself.
+
+Safety: a bot has exactly one webhook, so pointing a production bot at your laptop would take
+production down. If the current webhook is not a devmenu tunnel, devmenu warns in red and
+defaults to "no", even without a terminal. Use a separate test bot locally.
+
+Notes: the URL changes every time the tunnel starts, and devmenu re-registers the webhook.
+`down` stops the tunnel but keeps the webhook, so Telegram queues updates until the next `up`. After
+a Docker restart, start the tunnel again: it uses `restart: "no"` on purpose, because a silently
+restarted tunnel would get a new URL that Telegram doesn't know.
+
+## Design notes
+
+- **`up` always starts the whole stack**, not a list of services. Compose then also recreates
+  services that use `network_mode: service:X` when X is recreated. Otherwise they stay attached
+  to the deleted container's network and their port silently stops answering.
+- **The rebuild fingerprint** covers the `build:` section (including `dockerfile_inline`), the
+  Dockerfile, and the dependency files that git tracks in the build context. It is stored in
+  `~/.local/state/devmenu/builds.json`. On the first run, when there is no record yet, devmenu
+  compares the inputs' modification times with the existing image's creation date instead of
+  rebuilding everything: some images download large artifacts from slow servers. If a build fails,
+  the stack starts on the previous image and the build is retried on the next `up`. Ctrl+C
+  interrupts a long build the same way.
+- **No unconditional `--build`**: it fails when an external artifact downloaded during the build
+  has changed.
+- **Workers are not restarted automatically** after code changes. Use "Restart service".
+- **Without a terminal** (cron, pipes, `! devmenu …` inside an AI coding assistant) yes/no
+  questions take their default answer and print it. Dangerous questions default to "no".
+
+## License
+
+[Apache-2.0](LICENSE)

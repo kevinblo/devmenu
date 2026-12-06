@@ -1,0 +1,22 @@
+# Входящий туннель для webhook Telegram-бота (devmenu → «Webhook-туннель»).
+# Мы за NAT: Telegram не достучится до localhost, нужен публичный HTTPS.
+#   cloudflared (quick tunnel, *.trycloudflare.com, без аккаунта) → gate (nginx) → порт стека на хосте.
+# gate пропускает ТОЛЬКО POST на путь webhook с правильным X-Telegram-Bot-Api-Secret-Token,
+# остальное — 404/403: без него в интернет торчала бы вся локальная админка проекта.
+# Переменные задаёт devmenu: WEBHOOK_PATH, WEBHOOK_SECRET, ORIGIN_PORT. Имя compose-проекта —
+# devmenu-tunnel-<стек>. restart: no намеренно — после перезапуска cloudflared выдаёт новый
+# URL, и webhook молча смотрел бы в пустоту; пусть лучше туннель явно лежит.
+services:
+  gate:
+    image: nginx:1.30-alpine
+    environment: [WEBHOOK_PATH, WEBHOOK_SECRET, ORIGIN_PORT]
+    volumes:
+      - ./nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    restart: "no"
+
+  cloudflared:
+    image: cloudflare/cloudflared:2025.8.1
+    command: tunnel --no-autoupdate --url http://gate:80
+    depends_on: [gate]
+    restart: "no"

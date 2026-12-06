@@ -1,0 +1,931 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["questionary>=2.0", "rich>=13", "pyyaml>=6"]
+# ///
+"""devmenu — интерактивное меню локальных docker compose-стеков ваших проектов.
+
+Источник правды о стеке — `deploy/local/docker-compose.yml` самого проекта:
+имя compose-проекта, порты и ссылки (labels `devmenu.link.NN: "Название|URL"`).
+Настройки — ~/.config/devmenu/config.yml (см. config.example.yml), здесь только логика меню.
+https://github.com/kevinblo/devmenu — лицензия Apache-2.0.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import questionary
+import yaml
+from rich.console import Console
+from rich.style import Style
+from rich.table import Table
+from rich.text import Text
+
+HERE = Path(__file__).resolve().parent
+CONFIG = Path(os.environ.get("DEVMENU_CONFIG")
+              or Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "devmenu/config.yml")
+DEFAULT_COMPOSE = "deploy/local/docker-compose.yml"
+LINK_PREFIX = "devmenu.link."
+WEBHOOK_LABEL = "devmenu.webhook"          # "/путь|ПЕРЕМЕННАЯ_С_ТОКЕНОМ[|ПЕРЕМЕННАЯ_С_СЕКРЕТОМ]"
+TUNNEL_COMPOSE = HERE / "tunnel/docker-compose.yml"
+TUNNEL_URL_RE = re.compile(r"https://[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com")  # не api.trycloudflare.com
+BUILD_STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "devmenu/builds.json"
+# Файлы, от которых зависит образ: зависимости и Dockerfile. Код в локальных стеках
+# смонтирован томом, поэтому его правки пересборки не требуют и в отпечаток не входят.
+BUILD_INPUTS = ("Dockerfile*", "*.dockerfile", "requirements*.txt", "requirements/*.txt",
+                "pyproject.toml", "uv.lock", "poetry.lock", "Pipfile", "Pipfile.lock",
+                "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+                "composer.json", "composer.lock", "go.mod", "go.sum", "Gemfile", "Gemfile.lock")
+
+console = Console()
+
+
+# ---------------------------------------------------------------- модель
+
+@dataclass
+class Link:
+    order: str
+    title: str
+    url: str
+
+
+@dataclass
+class Webhook:
+    service: str
+    path: str        # путь webhook в приложении, например /bot/webhook.php
+    token_var: str   # переменная окружения сервиса с токеном бота
+    port: int        # опубликованный порт сервиса на хосте — туда смотрит туннель
+    token: str = field(default="", repr=False)
+    # Секрет, который приложение само сверяет с X-Telegram-Bot-Api-Secret-Token. Задан —
+    # туннель отдаёт Telegram его, а не случайный, иначе приложение отклонит апдейты.
+    secret: str = field(default="", repr=False)
+
+
+@dataclass
+class Project:
+    name: str
+    root: Path
+    compose: Path
+    compose_name: str = ""
+    services: list[str] = field(default_factory=list)       # без профилей
+    bot_services: list[str] = field(default_factory=list)   # profiles: [bot]
+    ports: list[int] = field(default_factory=list)
+    links: list[Link] = field(default_factory=list)
+    builds: dict[str, dict] = field(default_factory=dict)  # сервис -> секция build
+    images: dict[str, str] = field(default_factory=dict)   # сервис -> имя собираемого образа
+    webhook: Webhook | None = None                          # label devmenu.webhook
+    running: set[str] = field(default_factory=set)
+    exited: set[str] = field(default_factory=set)
+    error: str = ""
+
+    @property
+    def init_script(self) -> Path:
+        return self.compose.parent / "init.sh"
+
+    def dc(self, *args: str, profiles: bool = False) -> list[str]:
+        cmd = ["docker", "compose", "-f", str(self.compose)]
+        if profiles:
+            cmd += ["--profile", "*"]
+        return cmd + list(args)
+
+    @property
+    def state(self) -> str:
+        if self.error == "missing":
+            return "missing"
+        if self.error:
+            return "error"
+        main_up = [s for s in self.services if s in self.running]
+        if not main_up and not (self.running & set(self.bot_services)):
+            return "down"
+        if len(main_up) == len(self.services) and not (self.exited & set(self.services)):
+            return "up"
+        return "partial"
+
+
+def confirm(question: str, default: bool) -> bool:
+    """Да/нет. Без терминала (`! devmenu …` из Claude Code, cron, пайп) questionary падает
+    с EOFError — тогда берём ответ по умолчанию и печатаем его. Поэтому опасные вопросы
+    (чужой webhook, занятые порты) обязаны иметь default=False."""
+    if not sys.stdin.isatty():
+        console.print(f"{question} [dim](нет терминала — по умолчанию: {'да' if default else 'нет'})[/]")
+        return default
+    return bool(questionary.confirm(question, default=default).ask())
+
+
+def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+@dataclass
+class Config:
+    projects_dir: Path
+    compose_path: str                     # путь к стеку внутри проекта
+    projects: list[dict] | None           # явный список; None — искать в projects_dir
+    shared_compose: Path | None           # общая инфраструктура (БД, брокеры …), необязательно
+    shared_containers: list[str]
+
+
+def load_config() -> Config:
+    """Читает config.yml. Нет файла — значения по умолчанию: ~/projects, автопоиск, без общей инфры."""
+    data: dict = {}
+    if CONFIG.exists():
+        try:
+            data = yaml.safe_load(CONFIG.read_text()) or {}
+        except yaml.YAMLError as e:
+            sys.exit(f"devmenu: ошибка в {CONFIG}: {e}")
+    shared = data.get("shared") or {}
+    expand = lambda v: Path(os.path.expandvars(os.path.expanduser(str(v))))
+    return Config(
+        projects_dir=expand(data.get("projects_dir", "~/projects")),
+        compose_path=str(data.get("compose_path", DEFAULT_COMPOSE)),
+        projects=data.get("projects"),
+        shared_compose=expand(shared["compose"]) if shared.get("compose") else None,
+        shared_containers=[str(c) for c in shared.get("containers") or []],
+    )
+
+
+CFG = load_config()
+
+
+def discover(cfg: Config) -> list[Project]:
+    """Проекты без явного списка: каталоги projects_dir (и на уровень глубже, для монореп
+    вида app/app-backend), где есть compose_path. Имя — каталог верхнего уровня."""
+    found: dict[str, Project] = {}
+    if not cfg.projects_dir.is_dir():
+        return []
+    for compose in sorted(cfg.projects_dir.glob("*/" + cfg.compose_path)) + \
+            sorted(cfg.projects_dir.glob("*/*/" + cfg.compose_path)):
+        root = Path(str(compose)[: -len(cfg.compose_path)].rstrip("/"))
+        rel = root.relative_to(cfg.projects_dir)
+        if len(rel.parts) > 2:
+            continue
+        name = rel.parts[0] if rel.parts[0] not in found else str(rel)
+        found.setdefault(name, Project(name=name, root=root, compose=compose))
+    return list(found.values())
+
+
+def load_registry() -> list[Project]:
+    if CFG.projects is None:
+        return discover(CFG)
+    projects = []
+    for item in CFG.projects:
+        root = CFG.projects_dir / item["path"]
+        compose = root / item.get("compose", CFG.compose_path)
+        projects.append(Project(name=item.get("name") or Path(item["path"]).name, root=root, compose=compose))
+    return projects
+
+
+def inspect(p: Project) -> Project:
+    """Читает разрешённый compose-конфиг и текущее состояние контейнеров."""
+    p.error = ""
+    if not p.compose.exists():
+        p.error = "missing"
+        return p
+    cfg = run(p.dc("config", "--format", "json", profiles=True))
+    if cfg.returncode != 0:
+        p.error = cfg.stderr.strip().splitlines()[-1] if cfg.stderr.strip() else "compose config failed"
+        return p
+    conf = json.loads(cfg.stdout)
+    p.compose_name = conf.get("name", "")
+    p.services, p.bot_services, p.ports, p.links, p.builds, p.images = [], [], [], [], {}, {}
+    p.webhook = None
+    for name, svc in conf.get("services", {}).items():
+        if svc.get("build"):
+            p.builds[name] = svc["build"]
+            p.images[name] = svc.get("image") or f"{p.compose_name}-{name}"
+        (p.bot_services if svc.get("profiles") else p.services).append(name)
+        for port in svc.get("ports", []) or []:
+            if port.get("published"):
+                p.ports.append(int(port["published"]))
+        for key, val in (svc.get("labels") or {}).items():
+            if key.startswith(LINK_PREFIX) and "|" in val:
+                title, url = val.split("|", 1)
+                p.links.append(Link(key[len(LINK_PREFIX):], title.strip(), url.strip()))
+            elif key == WEBHOOK_LABEL:
+                p.webhook = parse_webhook(name, svc, val) or p.webhook
+    p.links.sort(key=lambda l: l.order)
+    p.ports.sort()
+    refresh_state(p)
+    return p
+
+
+def parse_webhook(name: str, svc: dict, label: str) -> Webhook | None:
+    path, var, secret_var = ([x.strip() for x in label.split("|")] + ["", ""])[:3]
+    published = [int(pt["published"]) for pt in svc.get("ports") or [] if pt.get("published")]
+    # Путь уходит в конфиг nginx — пускаем только безопасные символы.
+    if not re.fullmatch(r"/[A-Za-z0-9._~/-]*", path) or not var or not published:
+        console.print(f"[yellow]{WEBHOOK_LABEL} у {name}: нужен \"/путь|ПЕРЕМЕННАЯ\" и опубликованный порт[/]")
+        return None
+    env = svc.get("environment") or {}
+    secret = str(env.get(secret_var) or "") if secret_var else ""
+    if secret and not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", secret):
+        console.print(f"[yellow]{secret_var} у {name}: Telegram принимает только A-Z a-z 0-9 _ -, "
+                      f"до 256 символов — беру случайный секрет[/]")
+        secret = ""
+    return Webhook(name, path, var, published[0], str(env.get(var) or ""), secret)
+
+
+def refresh_state(p: Project) -> None:
+    p.running, p.exited = set(), set()
+    if not p.compose_name:
+        return
+    ps = run(["docker", "ps", "-a", "--filter", f"label=com.docker.compose.project={p.compose_name}",
+              "--format", '{{.Label "com.docker.compose.service"}}\t{{.State}}'])
+    for line in ps.stdout.splitlines():
+        svc, _, st = line.partition("\t")
+        (p.running if st == "running" else p.exited).add(svc)
+
+
+def inspect_all(projects: list[Project]) -> None:
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        list(ex.map(inspect, projects))
+
+
+# ---------------------------------------------------------------- порты/инфра
+
+def port_busy(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.2)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def port_owners() -> dict[int, str]:
+    """Опубликованные порты всех контейнеров -> compose-проект/имя контейнера."""
+    out = run(["docker", "ps", "--format",
+               '{{.Label "com.docker.compose.project"}}|{{.Names}}|{{.Ports}}']).stdout
+    owners: dict[int, str] = {}
+    for line in out.splitlines():
+        proj, name, ports = line.split("|", 2)
+        for chunk in ports.split(","):
+            if "->" in chunk:
+                host = chunk.split("->")[0].rsplit(":", 1)[-1]
+                for part in host.split("-") if host.count("-") == 1 else [host]:
+                    if part.isdigit():
+                        owners[int(part)] = proj or name
+    return owners
+
+
+def port_conflicts(p: Project) -> list[str]:
+    owners = port_owners()
+    conflicts = []
+    for port in p.ports:
+        owner = owners.get(port)
+        if owner == p.compose_name:
+            continue
+        if owner:
+            conflicts.append(f"{port} занят контейнером/стеком «{owner}»")
+        elif port_busy(port):
+            conflicts.append(f"{port} занят процессом на хосте (ss -ltnp 'sport = :{port}')")
+    return conflicts
+
+
+def shared_status() -> dict[str, bool]:
+    """Сервисы общей инфры -> запущен ли. С compose-файлом — по сервисам этого compose
+    (имя контейнера может отличаться), без него — по именам контейнеров."""
+    if not CFG.shared_containers:
+        return {}
+    if CFG.shared_compose:
+        out = run(["docker", "compose", "-f", str(CFG.shared_compose), "ps",
+                   "--status", "running", "--services"]).stdout.split()
+    else:
+        out = run(["docker", "ps", "--format", "{{.Names}}"]).stdout.split()
+    return {c: c in out for c in CFG.shared_containers}
+
+
+# ---------------------------------------------------------------- действия
+
+def open_url(url: str) -> None:
+    explorer = Path("/mnt/c/Windows/explorer.exe")
+    if shutil.which("wslview"):
+        cmd = ["wslview", url]
+    elif explorer.exists():
+        cmd = [str(explorer), url]       # explorer.exe всегда возвращает 1 — код не проверяем
+    elif sys.platform == "darwin":
+        cmd = ["open", url]
+    else:
+        cmd = ["xdg-open", url]
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd="/")
+    console.print(f"[green]→[/] {url}")
+
+
+def stream(cmd: list[str], cwd: Path | None = None) -> int:
+    console.print(f"[dim]$ {' '.join(cmd)}[/]")
+    try:
+        return subprocess.call(cmd, cwd=cwd)
+    except KeyboardInterrupt:
+        return 130
+
+
+def ensure_shared() -> bool:
+    missing = [c for c, ok in shared_status().items() if not ok]
+    if not missing:
+        return True
+    console.print(f"[yellow]Не запущена общая инфраструктура: {', '.join(missing)}[/]")
+    if not CFG.shared_compose:
+        return confirm("Всё равно поднять стек?", default=False)
+    if confirm(f"Поднять из {CFG.shared_compose}?", default=True):
+        stream(["docker", "compose", "-f", str(CFG.shared_compose), "up", "-d", *missing])
+        return all(shared_status().values())
+    return False
+
+
+def up(p: Project, bots: bool = False, build: bool = False, tunnel: bool = True) -> None:
+    if not ensure_shared():
+        return
+    conflicts = port_conflicts(p)
+    if conflicts:
+        console.print("[red]Конфликт портов:[/]")
+        for c in conflicts:
+            console.print(f"  • {c}")
+        console.print(f"[dim]Порты переопределяются в {p.compose.parent}/.env[/]")
+        if not confirm("Всё равно поднять?", default=False):
+            return
+    services = p.services + (p.bot_services if bots else [])
+    base = ["docker", "compose", "-f", str(p.compose)] + (["--profile", "bot"] if bots else [])
+    # Пересобираем только то, у чего изменились зависимости/Dockerfile (git pull принёс новый
+    # пакет — старый образ падает на импорте). Безусловный --build не годится: он ломается,
+    # когда сменился внешний артефакт (скачиваемый при сборке), — тогда поднимаем на старом образе.
+    stale = {s: build_fingerprint(p.builds[s]) for s in services if s in p.builds} if build \
+        else stale_builds(p, services)
+    if stale:
+        console.print(f"[yellow]Пересборка ({'принудительно' if build else 'изменились зависимости/Dockerfile'}): {', '.join(stale)}[/]")
+        if stream(base + ["build", *stale]) == 0:
+            save_build_state(p, stale)
+        else:
+            console.print("[red]Сборка упала — поднимаю на прежних образах[/]")
+    # Полный up (не по сервисам): compose пересоздаёт и зависимых по network_mode: service:X,
+    # иначе они остаются в сетевом неймспейсе удалённого контейнера (порт молча не отвечает).
+    if stream(base + ["up", "-d", "--remove-orphans"]) != 0:
+        return
+    # Стек с webhook-ботом без туннеля бесполезен (мы за NAT) — поднимаем вместе со стеком.
+    # Уже запущенный не трогаем: переподъём сменил бы URL и дёрнул setWebhook на каждом
+    # «Применить изменения».
+    if tunnel and p.webhook and tunnel_url(p) is None:
+        refresh_state(p)
+        tunnel_start(p, auto=True)
+
+
+def build_inputs(build: dict) -> list[Path]:
+    """Dockerfile и отслеживаемые git файлы зависимостей в контексте сборки."""
+    ctx = Path(build.get("context", "."))
+    files: set[Path] = set()
+    if not build.get("dockerfile_inline"):
+        files.add(ctx / build.get("dockerfile", "Dockerfile"))
+    ls = run(["git", "-C", str(ctx), "ls-files", "-z", "--", *[f":(glob)**/{g}" for g in BUILD_INPUTS]])
+    if ls.returncode == 0:
+        files |= {ctx / name for name in ls.stdout.split("\0") if name and "node_modules/" not in name}
+    return sorted(files)
+
+
+def build_fingerprint(build: dict) -> str:
+    """Хеш секции build и её входных файлов."""
+    h = hashlib.sha256(json.dumps(build, sort_keys=True).encode())
+    ctx = Path(build.get("context", "."))
+    for path in build_inputs(build):
+        if path.is_file():
+            h.update(str(path.relative_to(ctx) if path.is_relative_to(ctx) else path).encode())
+            h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def load_build_state() -> dict:
+    try:
+        return json.loads(BUILD_STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_build_state(p: Project, prints: dict[str, str]) -> None:
+    state = load_build_state()
+    state.setdefault(p.compose_name, {}).update(prints)
+    BUILD_STATE.parent.mkdir(parents=True, exist_ok=True)
+    BUILD_STATE.write_text(json.dumps(state, indent=2, sort_keys=True))
+
+
+def image_created(image: str) -> float | None:
+    out = run(["docker", "image", "inspect", "--format", "{{.Created}}", image])
+    if out.returncode != 0:
+        return None
+    from datetime import datetime
+    stamp = out.stdout.strip()
+    # Docker отдаёт наносекунды и Z — fromisoformat понимает максимум микросекунды.
+    head, _, frac = stamp.rstrip("Z").partition(".")
+    return datetime.fromisoformat(f"{head}.{(frac + '000000')[:6]}+00:00").timestamp()
+
+
+def stale_builds(p: Project, services: list[str]) -> dict[str, str]:
+    """Сервисы, чьи зависимости/Dockerfile изменились с последней сборки через devmenu.
+
+    Записи о сервисе ещё нет (первый запуск devmenu для проекта) — сравниваем входные файлы
+    с датой существующего образа: новее образа — пересобрать, иначе принять образ как есть
+    и запомнить отпечаток. Без этого первый up пересобирал всё подряд, включая образы,
+    которые качают артефакты с медленных внешних серверов по полчаса.
+    """
+    known = load_build_state().get(p.compose_name, {})
+    stale, adopted = {}, {}
+    for s in services:
+        if s not in p.builds:
+            continue
+        fp = build_fingerprint(p.builds[s])
+        if known.get(s) == fp:
+            continue
+        created = None if s in known else image_created(p.images[s])
+        inputs = build_inputs(p.builds[s]) + ([p.compose] if p.builds[s].get("dockerfile_inline") else [])
+        newest = max((f.stat().st_mtime for f in inputs if f.is_file()), default=0)
+        if created is not None and newest <= created:
+            adopted[s] = fp
+        else:
+            stale[s] = fp
+    if adopted:
+        save_build_state(p, adopted)
+    return stale
+
+
+def down(p: Project) -> None:
+    stream(p.dc("down", "--remove-orphans", profiles=True))
+    # Туннель живёт вместе со стеком. Webhook не удаляем: следующий up его перезапишет,
+    # а апдейты до тех пор копятся у Telegram, а не теряются.
+    if p.webhook and tunnel_url(p) is not None:
+        stream(tunnel_cmd(p, "down"))
+
+
+# ---------------------------------------------------------------- webhook-туннель
+
+def tunnel_cmd(p: Project, *args: str) -> list[str]:
+    return ["docker", "compose", "-f", str(TUNNEL_COMPOSE), "-p", f"devmenu-tunnel-{p.compose_name}", *args]
+
+
+def tunnel_url(p: Project) -> str | None:
+    """Публичный URL туннеля, если cloudflared запущен (иначе None)."""
+    ps = run(tunnel_cmd(p, "ps", "--status", "running", "-q", "cloudflared"))
+    if not ps.stdout.strip():
+        return None
+    logs = run(tunnel_cmd(p, "logs", "--no-log-prefix", "cloudflared"))
+    found = TUNNEL_URL_RE.findall(logs.stdout + logs.stderr)
+    return found[-1] if found else ""
+
+
+def tg(token: str, method: str, **params) -> dict:
+    """Вызов Bot API. Ошибки — исключением с описанием от Telegram; токен в текст не попадает."""
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}",
+                                 data=json.dumps(params).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.load(r)["result"]
+    except urllib.error.HTTPError as e:
+        try:
+            desc = json.load(e).get("description", "")
+        except ValueError:
+            desc = ""
+        raise RuntimeError(f"{method}: HTTP {e.code} {desc}") from None
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise RuntimeError(f"{method}: {getattr(e, 'reason', e)}") from None
+
+
+def tunnel_start(p: Project, auto: bool = False) -> None:
+    """auto — вызов из up: подтверждение спрашивается, только если webhook бота чужой."""
+    w = p.webhook
+    if not w.token:
+        console.print(f"[{'yellow' if auto else 'red'}]Webhook-туннель не поднят: пустой {w.token_var} "
+                      f"у сервиса {w.service}[/] — впишите токен в env-файл стека")
+        return
+    if w.service not in p.running:
+        console.print(f"[yellow]Сервис {w.service} не запущен — туннель поднимется, но webhook будет падать[/]")
+    try:
+        me = tg(w.token, "getMe")
+        info = tg(w.token, "getWebhookInfo")
+    except RuntimeError as e:
+        console.print(f"[red]{e}[/]")
+        return
+    current = info.get("url", "")
+    # Webhook у бота один: если это боевой бот, setWebhook отключит прод. Явно показываем, что заменяем.
+    console.print(f"Бот: [bold]@{me.get('username')}[/]   текущий webhook: {current or '[dim]не задан[/]'}")
+    foreign = bool(current) and not TUNNEL_URL_RE.match(current)
+    if foreign:
+        console.print("[red]Webhook указывает не на туннель devmenu — возможно, это боевой бот![/]")
+    if (foreign or not auto) and not confirm(
+            "Поднять туннель и переключить webhook на него?", default=not foreign):
+        return
+    secret = w.secret or secrets.token_urlsafe(32)
+    env = {**os.environ, "WEBHOOK_PATH": w.path, "WEBHOOK_SECRET": secret, "ORIGIN_PORT": str(w.port)}
+    # --force-recreate: новый секрет должен попасть в nginx, а cloudflared — выдать свежий URL.
+    console.print(f"[dim]$ {' '.join(tunnel_cmd(p, 'up', '-d', '--force-recreate'))}[/]")
+    if subprocess.call(tunnel_cmd(p, "up", "-d", "--force-recreate"), env=env) != 0:
+        return
+    url = None
+    for _ in range(40):
+        url = tunnel_url(p)
+        if url:
+            break
+        time.sleep(1)
+    if not url:
+        console.print("[red]cloudflared не выдал URL за 40 с[/] — см. логи: " + " ".join(tunnel_cmd(p, "logs")))
+        return
+    # Свежий *.trycloudflare.com первые секунды не резолвится, и setWebhook отвечает
+    # «bad webhook: Failed to resolve host» — ждём, пока туннель ответит (шлюз даёт 404 на /),
+    # и всё равно повторяем: DNS у Telegram может отставать от нашего.
+    console.print("[dim]Жду, пока туннель станет доступен…[/]")
+    for _ in range(30):
+        try:
+            urllib.request.urlopen(url + "/", timeout=5)
+            break
+        except urllib.error.HTTPError:
+            break                     # ответил шлюз — туннель живой
+        except (urllib.error.URLError, TimeoutError, OSError):
+            time.sleep(2)
+    hook = url + w.path
+    for attempt in range(6):
+        try:
+            tg(w.token, "setWebhook", url=hook, secret_token=secret)
+            break
+        except RuntimeError as e:
+            if attempt == 5:
+                console.print(f"[red]{e}[/] — туннель оставлен, повторите пункт меню")
+                return
+            console.print(f"[yellow]{e} — повтор через 5 с[/]")
+            time.sleep(5)
+    console.print(f"[green]Webhook → {hook}[/]")
+    console.print("[dim]Пропускается только POST с секретом из setWebhook; webhook, заданный в обход "
+                  "devmenu (админка проекта), получит 403 — переподнимите туннель.[/]")
+
+
+def tunnel_stop(p: Project) -> None:
+    stream(tunnel_cmd(p, "down"))
+    w = p.webhook
+    if w and w.token and confirm("Удалить webhook у бота (иначе Telegram копит ошибки доставки)?",
+                                 default=True):
+        try:
+            info = tg(w.token, "getWebhookInfo")
+            if TUNNEL_URL_RE.match(info.get("url", "")):
+                tg(w.token, "deleteWebhook")
+                console.print("[green]webhook удалён[/]")
+            else:
+                console.print(f"[yellow]webhook уже не туннельный ({info.get('url') or 'не задан'}) — не трогаю[/]")
+        except RuntimeError as e:
+            console.print(f"[red]{e}[/]")
+
+
+def pick_service(p: Project, prompt: str, allow_all: bool = False) -> str | None:
+    names = sorted(p.services + p.bot_services)
+    choices = [questionary.Choice(f"{'●' if s in p.running else '○'} {s}", s) for s in names]
+    if allow_all:
+        choices.insert(0, questionary.Choice("все сервисы", ""))
+    return questionary.select(prompt, choices=choices + [questionary.Choice("← назад", None)]).ask()
+
+
+# ---------------------------------------------------------------- UI
+
+STATE_VIEW = {
+    "up": "[green]● поднят[/]",
+    "partial": "[yellow]◐ частично[/]",
+    "down": "[dim]○ остановлен[/]",
+    "error": "[red]✗ ошибка[/]",
+    "missing": "[dim]— нет стека[/]",
+}
+STATE_ICON = {"up": "●", "partial": "◐", "down": "○", "error": "✗", "missing": "—"}
+
+
+SHORT_TITLE_MAX = 14
+SAFE_URL_RE = re.compile(r"https?://[^\s\x00-\x1f\x7f]+")
+
+
+def short_titles(links: list[Link]) -> list[str]:
+    """Короткие подписи для таблицы: без скобок, длинное — до первого слова, без повторов.
+
+    «Back-office полный (SaaS, …)» → «Back-office полный» (первое слово занято соседом),
+    «Статус BFF → API» → «Статус». Полные названия — в меню проекта.
+    """
+    out: list[str] = []
+    for l in links:
+        full = re.sub(r"\s*\(.*?\)", "", l.title).strip() or l.title
+        short = full if len(full) <= SHORT_TITLE_MAX else full.split()[0]
+        out.append(full if short in out else short)
+    return out
+
+
+def links_cell(p: Project) -> Text:
+    """Ссылки проекта гиперссылками терминала (OSC 8): клик открывает без входа в проект.
+
+    Text, а не markup: в названиях бывают «[», а URL с управляющими символами
+    в escape-последовательность не пускаем. Стек не поднят — ссылки тусклые, но кликабельны.
+    """
+    cell = Text()
+    for l, title in zip(p.links, short_titles(p.links)):
+        if not SAFE_URL_RE.fullmatch(l.url):
+            continue
+        if cell:
+            cell.append(" · ", style="dim")
+        cell.append(title, style=Style(link=l.url, underline=True,
+                                       dim=p.state not in ("up", "partial")))
+    return cell or Text(", ".join(map(str, p.ports)), style="dim")
+
+
+def print_overview(projects: list[Project]) -> None:
+    infra = shared_status()
+    infra_txt = "  ".join(f"[{'green' if ok else 'red'}]{n}[/]" for n, ok in infra.items())
+    if not projects:
+        console.print(f"[yellow]Проектов не найдено[/] в {CFG.projects_dir} (ищется */{CFG.compose_path}). "
+                      f"Настройки: {CONFIG}")
+    table = Table(title="Локальные стеки", title_justify="left", caption=f"общая инфра: {infra_txt}" if infra else None,
+                  caption_justify="left", show_lines=False)
+    table.add_column("Проект")
+    table.add_column("Состояние")
+    table.add_column("Сервисы", justify="right")
+    table.add_column("Ссылки (клик)")
+    for p in projects:
+        if p.error:
+            detail = (f"[dim]нет {p.compose.relative_to(p.root)}[/]" if p.error == "missing"
+                      else f"[red]{p.error}[/]")
+            table.add_row(p.name, STATE_VIEW[p.state], "", detail)
+            continue
+        n_up = len([s for s in p.services if s in p.running])
+        svc = f"{n_up}/{len(p.services)}"
+        if p.bot_services:
+            svc += f" +бот {len(p.running & set(p.bot_services))}/{len(p.bot_services)}"
+        table.add_row(p.name, STATE_VIEW[p.state], svc, links_cell(p))
+    console.print(table)
+
+
+def print_project(p: Project) -> None:
+    console.rule(f"[bold]{p.name}[/] — {STATE_VIEW[p.state]}")
+    console.print(f"[dim]{p.compose}[/]")
+    for s in sorted(p.services + p.bot_services):
+        mark = "[green]●[/]" if s in p.running else ("[red]✗[/]" if s in p.exited else "[dim]○[/]")
+        console.print(f"  {mark} {s}{' [dim](профиль bot)[/]' if s in p.bot_services else ''}")
+
+
+def project_menu(p: Project) -> None:
+    while True:
+        inspect(p)
+        print_project(p)
+        if p.error:
+            console.print(f"[red]{'нет ' + str(p.compose) if p.error == 'missing' else p.error}[/]")
+            questionary.press_any_key_to_continue().ask()
+            return
+        choices: list = []
+        if p.state != "up":
+            choices.append(questionary.Choice("▶ Поднять стек", "up"))
+        else:
+            # Тот же up: пересоберёт образы с изменившимися зависимостями и пересоздаст
+            # контейнеры с изменившимся compose/.env — нужно после git pull на поднятом стеке.
+            stale = stale_builds(p, p.services)
+            hint = f" — пересобрать: {', '.join(stale)}" if stale else ""
+            choices.append(questionary.Choice(f"▶ Применить изменения (compose, .env, зависимости){hint}", "up"))
+        choices.append(questionary.Choice("⟳ Пересобрать образы и поднять", "rebuild"))
+        if p.bot_services:
+            choices.append(questionary.Choice("▶ Поднять стек с ботами (profile bot)", "up_bots"))
+        if p.state != "down":
+            choices.append(questionary.Choice("■ Остановить стек", "down"))
+            choices.append(questionary.Choice("↻ Перезапустить сервис…", "restart"))
+            choices.append(questionary.Choice("☰ Логи…", "logs"))
+            choices.append(questionary.Choice("⌨ Shell в сервис…", "shell"))
+        if p.init_script.exists():
+            choices.append(questionary.Choice("⚙ Init (БД, vhost, бакеты, seed)", "init"))
+        if p.webhook:
+            turl = tunnel_url(p)
+            if turl is None:
+                choices.append(questionary.Choice("⇄ Webhook-туннель: поднять (публичный HTTPS → бот)", "tunnel"))
+            else:
+                choices.append(questionary.Choice(f"⇄ Webhook-туннель: переподнять  {turl or '…'}", "tunnel"))
+                choices.append(questionary.Choice("⇄ Webhook-туннель: остановить", "tunnel_stop"))
+        if p.links:
+            choices.append(questionary.Separator("── ссылки ──"))
+            for i, l in enumerate(p.links):
+                choices.append(questionary.Choice(f"🌐 {l.title}  {l.url}", f"link:{i}"))
+            choices.append(questionary.Choice("🌐 Открыть все ссылки", "links_all"))
+        choices += [questionary.Separator(), questionary.Choice("← Назад", "back")]
+
+        action = questionary.select(f"{p.name}:", choices=choices).ask()
+        if action in (None, "back"):
+            return
+        if action == "up":
+            up(p)
+        elif action == "rebuild":
+            up(p, build=True)
+        elif action == "up_bots":
+            up(p, bots=True)
+        elif action == "down":
+            down(p)
+        elif action == "init":
+            stream([str(p.init_script)], cwd=p.compose.parent)
+        elif action == "tunnel":
+            tunnel_start(p)
+        elif action == "tunnel_stop":
+            tunnel_stop(p)
+        elif action == "restart":
+            svc = pick_service(p, "Какой сервис перезапустить?")
+            if svc:
+                stream(p.dc("restart", svc, profiles=True))
+        elif action == "logs":
+            svc = pick_service(p, "Логи какого сервиса? (Ctrl+C — выход)", allow_all=True)
+            if svc is not None:
+                stream(p.dc("logs", "-f", "--tail", "200", *([svc] if svc else []), profiles=True))
+        elif action == "shell":
+            svc = pick_service(p, "Shell в какой сервис?")
+            if svc:
+                stream(p.dc("exec", svc, "sh", "-c", "command -v bash >/dev/null && exec bash || exec sh",
+                            profiles=True))
+        elif action.startswith("link:"):
+            open_url(p.links[int(action[5:])].url)
+        elif action == "links_all":
+            for l in p.links:
+                open_url(l.url)
+
+
+def main_menu() -> None:
+    if not CONFIG.exists() and sys.stdin.isatty() and \
+            confirm(f"Нет настроек ({CONFIG}). Пройти первую настройку (devmenu init)?", default=True):
+        if init_wizard() != 0:
+            return
+        os.execv(sys.executable, [sys.executable, __file__])   # перечитать новый конфиг
+    projects = load_registry()
+    while True:
+        console.clear()
+        inspect_all(projects)
+        print_overview(projects)
+        choices = [questionary.Choice(f"{STATE_ICON[p.state]} {p.name}", p) for p in projects]
+        choices += [questionary.Separator(), questionary.Choice("↻ Обновить", "refresh"),
+                    questionary.Choice("✕ Выход", "exit")]
+        sel = questionary.select("Проект:", choices=choices, use_shortcuts=False).ask()
+        if sel in (None, "exit"):
+            return
+        if sel == "refresh":
+            continue
+        project_menu(sel)
+
+
+# ---------------------------------------------------------------- CLI
+
+def init_wizard() -> int:
+    """devmenu init — первая настройка: пишет config.yml и предлагает ссылку в ~/.local/bin."""
+    if not sys.stdin.isatty():
+        print("devmenu init интерактивный — запустите в терминале")
+        return 2
+    console.rule("[bold]devmenu init[/]")
+    if CONFIG.exists():
+        console.print(f"Уже есть {CONFIG} — текущие значения подставлены по умолчанию.")
+    home = str(Path.home())
+    tilde = lambda p: str(p).replace(home, "~", 1) if str(p).startswith(home) else str(p)
+
+    # 1. Папка проектов
+    while True:
+        answer = questionary.path("Папка с проектами:", default=tilde(CFG.projects_dir),
+                                  only_directories=True).ask()
+        if answer is None:
+            return 130
+        projects_dir = Path(os.path.expanduser(answer))
+        if projects_dir.is_dir():
+            break
+        console.print(f"[red]Нет каталога {projects_dir}[/]")
+    compose_path = questionary.text("Где в проекте лежит локальный стек:", default=CFG.compose_path).ask()
+    if compose_path is None:
+        return 130
+
+    # 2. Проекты: автопоиск или фиксированный список
+    found = discover(Config(projects_dir, compose_path, None, None, []))
+    console.print(f"Найдено проектов: {len(found)}" + (f" — {', '.join(p.name for p in found)}" if found else
+                  f" [yellow](нет */{compose_path} — см. «Подключение проекта» в README)[/]"))
+    projects = None
+    if found and questionary.select("Список проектов:", choices=[
+            questionary.Choice("искать автоматически при каждом запуске (новые появятся сами)", "auto"),
+            questionary.Choice("зафиксировать выбранные (порядок и имена можно править в конфиге)", "list"),
+    ]).ask() == "list":
+        chosen = questionary.checkbox("Какие проекты показывать:", choices=[
+            questionary.Choice(p.name, p, checked=True) for p in found]).ask()
+        if chosen is None:
+            return 130
+        projects = [{"name": p.name, "path": str(p.root.relative_to(projects_dir))} for p in chosen]
+
+    # 3. Общая инфраструктура
+    shared: dict = {}
+    guess = CFG.shared_compose or next((p for p in (Path.home() / "docker-compose.yaml",
+                                                    Path.home() / "docker-compose.yml") if p.exists()), None)
+    console.print("[dim]Общая инфраструктура — один compose-файл с БД/брокерами, которыми пользуются все "
+                  "стеки; devmenu проверяет её перед up и предлагает поднять.[/]")
+    answer = questionary.path("Compose-файл общей инфраструктуры (пусто — нет):",
+                              default=tilde(guess) if guess else "").ask()
+    if answer is None:
+        return 130
+    if answer.strip():
+        shared_compose = Path(os.path.expanduser(answer.strip()))
+        cfg = run(["docker", "compose", "-f", str(shared_compose), "config", "--services"])
+        if cfg.returncode != 0:
+            console.print(f"[red]Не читается {shared_compose}:[/] {cfg.stderr.strip()[-300:]}")
+            return 1
+        services = cfg.stdout.split()
+        chosen = questionary.checkbox("Какие сервисы обязательны перед up:", choices=[
+            questionary.Choice(s, s, checked=not CFG.shared_containers or s in CFG.shared_containers)
+            for s in services]).ask()
+        if chosen is None:
+            return 130
+        shared = {"compose": tilde(shared_compose), "containers": chosen}
+
+    # 4. Запись
+    data: dict = {"projects_dir": tilde(projects_dir)}
+    if compose_path != DEFAULT_COMPOSE:
+        data["compose_path"] = compose_path
+    if projects is not None:
+        data["projects"] = projects
+    if shared:
+        data["shared"] = shared
+    text = "# Настройки devmenu — создано `devmenu init`, шаблон с пояснениями: config.example.yml\n" + \
+        yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+    console.print(f"\n[bold]{CONFIG}[/]\n{text}")
+    if CONFIG.exists():
+        if not confirm("Перезаписать (старый сохранится как config.yml.bak)?", default=True):
+            return 1
+        CONFIG.with_name("config.yml.bak").write_text(CONFIG.read_text())
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(text)
+    console.print(f"[green]Сохранено: {CONFIG}[/]")
+
+    # 5. Команда devmenu в PATH
+    link = Path.home() / ".local/bin/devmenu"
+    me = Path(__file__).resolve()
+    if shutil.which("devmenu") is None and not link.exists() and \
+            confirm(f"Сделать команду devmenu ({link} → {me})?", default=True):
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(me)
+        console.print(f"[green]Готово[/]" + ("" if str(link.parent) in os.environ.get("PATH", "").split(":")
+                                             else f" — добавьте {link.parent} в PATH"))
+    console.print("Дальше: [bold]devmenu[/] — меню, [bold]devmenu status[/] — таблица.")
+    return 0
+
+
+USAGE = """\
+devmenu                 интерактивное меню
+devmenu init            первая настройка (папка проектов, общая инфра) → ~/.config/devmenu/config.yml
+devmenu status          таблица состояний
+devmenu up <проект>     поднять стек        (--bots — с ботами, --build — пересобрать образы,
+                        --no-tunnel — без webhook-туннеля)
+devmenu down <проект>   остановить стек
+devmenu links <проект>  вывести ссылки      (devmenu open <проект> — открыть все)
+devmenu tunnel <проект> [stop]  webhook-туннель для бота за NAT (label devmenu.webhook)
+"""
+
+
+def cli(argv: list[str]) -> int:
+    cmd = argv[0]
+    if cmd in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    if cmd == "init":
+        return init_wizard()
+    projects = load_registry()
+    if cmd == "status":
+        inspect_all(projects)
+        print_overview(projects)
+        return 0
+    if len(argv) < 2:
+        print(USAGE)
+        return 2
+    by_name = {p.name: p for p in projects}
+    p = by_name.get(argv[1])
+    if not p:
+        console.print(f"[red]Нет проекта {argv[1]}[/]. Есть: {', '.join(by_name)}")
+        return 2
+    inspect(p)
+    if p.error:
+        console.print(f"[red]{'нет ' + str(p.compose) if p.error == 'missing' else p.error}[/]")
+        return 1
+    if cmd == "up":
+        up(p, bots="--bots" in argv, build="--build" in argv, tunnel="--no-tunnel" not in argv)
+    elif cmd == "down":
+        down(p)
+    elif cmd == "links":
+        for l in p.links:
+            print(f"{l.title}\t{l.url}")
+    elif cmd == "open":
+        for l in p.links:
+            open_url(l.url)
+    elif cmd == "tunnel":
+        if not p.webhook:
+            console.print(f"[red]У {p.name} нет label {WEBHOOK_LABEL}[/]")
+            return 1
+        (tunnel_stop if "stop" in argv[2:] else tunnel_start)(p)
+    else:
+        print(USAGE)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(cli(sys.argv[1:]) if len(sys.argv) > 1 else main_menu())
+    except KeyboardInterrupt:
+        sys.exit(130)

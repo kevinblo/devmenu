@@ -1,0 +1,22 @@
+# devmenu settings. Copy to ~/.config/devmenu/config.yml (or run `devmenu init`).
+# Another location: DEVMENU_CONFIG=/path/to/config.yml. Every key is optional.
+
+# Folder with your projects.
+projects_dir: ~/projects
+
+# Where the local stack lives inside each project.
+compose_path: deploy/local/docker-compose.yml
+
+# Projects to show. Leave this out to auto-discover: every <projects_dir>/*/<compose_path>
+# and one level deeper (<projects_dir>/*/*/<compose_path>, for monorepos).
+# A fixed list keeps your order and lets you rename entries.
+# projects:
+#   - {name: shop,  path: shop}
+#   - {name: blog,  path: blog/blog-backend}
+#   - {name: admin, path: admin, compose: docker/dev.yml}   # non-default stack location
+
+# Shared infrastructure that every stack uses (databases, brokers, S3 …).
+# devmenu checks these services before `up` and offers to start the missing ones.
+# shared:
+#   compose: ~/docker-compose.yaml
+#   containers: [postgres, redis, rabbitmq, minio]          # service names in that compose file
