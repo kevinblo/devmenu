@@ -80,6 +80,9 @@ devmenu init
 
 It writes `~/.config/devmenu/config.yml`. Running `devmenu` without a config offers the same setup.
 
+Your projects have no `deploy/local` yet? Let an AI agent survey them first: see
+[The easy way: set up all projects with an AI agent](#the-easy-way-set-up-all-projects-with-an-ai-agent).
+
 To update: `uv tool install --reinstall https://github.com/kevinblo/devmenu/archive/refs/heads/main.tar.gz`
 (`uv tool upgrade` keeps the cached archive). To uninstall: `uv tool uninstall devmenu`, then delete
 `~/.config/devmenu` and `~/.local/state/devmenu`.
@@ -174,7 +177,7 @@ Rules:
   `projects_dir` left out of it: they can still be started by hand. A symlinked folder counts as the
   same project.
 
-### Auditing all projects with an AI agent
+### The easy way: set up all projects with an AI agent
 
 [docs/prompts/audit-stacks.en.md](docs/prompts/audit-stacks.en.md) ([Russian](docs/prompts/audit-stacks.ru.md))
 is a prompt for a coding agent (Claude Code or similar). The agent goes through every folder in
@@ -192,8 +195,28 @@ When to run it:
    `devmenu doctor` shows many warnings.
 
 Order on a new machine: `devmenu init` → `devmenu doctor` → the agent → the changes from its report →
-`devmenu init` again if you keep a fixed project list → `devmenu doctor`. Open the agent in
-`projects_dir` and paste the prompt as the first message.
+`devmenu init` again if you keep a fixed project list → `devmenu doctor`.
+
+Run the agent from `projects_dir`. The prompt is fetched from GitHub, because `uv tool install` installs
+only the script. From a git checkout you can use `"$(cat docs/prompts/audit-stacks.en.md)"` instead.
+
+```bash
+cd ~/projects
+PROMPT="$(curl -fsSL https://raw.githubusercontent.com/kevinblo/devmenu/main/docs/prompts/audit-stacks.en.md)"
+
+# Claude Code: interactive, you can ask follow-up questions after the report
+claude "$PROMPT"
+# Claude Code: prints the report and exits
+claude -p "$PROMPT" > audit.md
+
+# ChatGPT: through the Codex CLI (the ChatGPT website cannot see your files)
+codex "$PROMPT"
+codex exec "$PROMPT" > audit.md
+```
+
+The prompt already forbids changes. For a hard guarantee add `--permission-mode plan` (Claude Code) or
+`--sandbox read-only` (Codex). Without a prompt for permission, the non-interactive runs may then skip
+checks such as `docker compose config`, so start with the interactive run.
 
 ## Telegram webhook tunnel
 

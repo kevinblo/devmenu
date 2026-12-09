@@ -83,6 +83,9 @@ devmenu init
 Результат записывается в `~/.config/devmenu/config.yml`. Если запустить `devmenu` без конфига,
 он предложит ту же настройку.
 
+В проектах ещё нет `deploy/local`? Сначала пусть их разберёт ИИ-агент: см.
+[Простой путь: настроить все проекты с ИИ-агентом](#простой-путь-настроить-все-проекты-с-ии-агентом).
+
 Обновление: `uv tool install --reinstall https://github.com/kevinblo/devmenu/archive/refs/heads/main.tar.gz`
 (`uv tool upgrade` берёт архив из кэша). Удаление: `uv tool uninstall devmenu`, затем удалите
 `~/.config/devmenu` и `~/.local/state/devmenu`.
@@ -177,7 +180,7 @@ networks:
   учитывает общую инфраструктуру и, при явном списке `projects:`, стеки из `projects_dir`, которых в
   списке нет: их всё равно можно поднять руками. Папка-симлинк считается тем же проектом.
 
-### Аудит всех проектов ИИ-агентом
+### Простой путь: настроить все проекты с ИИ-агентом
 
 [docs/prompts/audit-stacks.ru.md](docs/prompts/audit-stacks.ru.md) ([English](docs/prompts/audit-stacks.en.md)) —
 промпт для агента (Claude Code или похожего). Агент проходит по всем папкам в `projects_dir`.
@@ -194,8 +197,28 @@ networks:
    `devmenu doctor` показывает много предупреждений.
 
 Порядок на новой машине: `devmenu init` → `devmenu doctor` → агент → правки по его отчёту →
-повторный `devmenu init`, если список проектов фиксированный → `devmenu doctor`. Агента откройте
-в `projects_dir` и вставьте промпт первым сообщением.
+повторный `devmenu init`, если список проектов фиксированный → `devmenu doctor`.
+
+Агента запускайте из `projects_dir`. Промпт скачивается с GitHub, потому что `uv tool install` ставит
+только скрипт. Из git-клона можно подставить `"$(cat docs/prompts/audit-stacks.ru.md)"`.
+
+```bash
+cd ~/projects
+PROMPT="$(curl -fsSL https://raw.githubusercontent.com/kevinblo/devmenu/main/docs/prompts/audit-stacks.ru.md)"
+
+# Claude Code: интерактивно, после отчёта можно задавать вопросы
+claude "$PROMPT"
+# Claude Code: выводит отчёт и завершается
+claude -p "$PROMPT" > audit.md
+
+# ChatGPT: через Codex CLI (сайт ChatGPT не видит ваши файлы)
+codex "$PROMPT"
+codex exec "$PROMPT" > audit.md
+```
+
+Промпт и так запрещает правки. Для жёсткой гарантии добавьте `--permission-mode plan` (Claude Code)
+или `--sandbox read-only` (Codex). Без возможности спросить разрешение неинтерактивный запуск может
+пропустить проверки вроде `docker compose config`, поэтому начинайте с интерактивного.
 
 ## Webhook-туннель для Telegram
 
