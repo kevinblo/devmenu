@@ -64,7 +64,8 @@ The project menu (here, a stack with a webhook bot):
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # 2. devmenu as a uv tool: puts `devmenu` into ~/.local/bin
-uv tool install git+https://github.com/kevinblo/devmenu
+#    (an archive, not git+https: the repo uses SHA-256 objects, which uv's git cannot fetch)
+uv tool install https://github.com/kevinblo/devmenu/archive/refs/heads/main.tar.gz
 
 # 3. First-time setup: projects folder, shared infrastructure
 devmenu init
@@ -79,7 +80,8 @@ devmenu init
 
 It writes `~/.config/devmenu/config.yml`. Running `devmenu` without a config offers the same setup.
 
-To update: `uv tool upgrade devmenu`. To uninstall: `uv tool uninstall devmenu`, then delete
+To update: `uv tool install --reinstall https://github.com/kevinblo/devmenu/archive/refs/heads/main.tar.gz`
+(`uv tool upgrade` keeps the cached archive). To uninstall: `uv tool uninstall devmenu`, then delete
 `~/.config/devmenu` and `~/.local/state/devmenu`.
 
 **From a git checkout** (to hack on it): `git clone https://github.com/kevinblo/devmenu.git ~/devmenu`,
@@ -160,12 +162,38 @@ Rules:
   the table cuts long titles at the first word and drops anything in brackets. `${VAR:-default}` is
   expanded by `docker compose config`, so the link uses the same port as `ports:`.
 - **Ports**: give each project its own range (`101xx`, `102xx` …) and publish ports through a variable
-  with a default. Port conflicts are checked before `up`.
+  with a default. Port conflicts with running containers are checked before `up`; `devmenu init` and
+  `devmenu doctor` list ports that two stacks would both publish (only a report: change them in the
+  project's compose or `.env`).
 - **Profiles**: any service with `profiles:` counts as a bot and is not started by default.
 - **`init.sh`** next to the compose file (executable and idempotent: databases, buckets, seed data,
   `.env` generation) adds an "Init" menu item.
 - Check the result with `devmenu doctor`: it reports a broken compose file, a missing `name:`, a
-  missing external network, ports shared by two projects and malformed labels.
+  missing external network, malformed labels, and ports or compose names shared by two stacks. The port
+  check also covers the shared infrastructure and, with an explicit `projects:` list, the stacks in
+  `projects_dir` left out of it: they can still be started by hand. A symlinked folder counts as the
+  same project.
+
+### Auditing all projects with an AI agent
+
+[docs/prompts/audit-stacks.en.md](docs/prompts/audit-stacks.en.md) ([Russian](docs/prompts/audit-stacks.ru.md))
+is a prompt for a coding agent (Claude Code or similar). The agent goes through every folder in
+`projects_dir`. It checks each `deploy/local` against the rules above, describes the stack for projects
+that have none, and draws a port map with a proposed range for each stack. The mode is analysis only:
+the agent changes no files, and you make the changes after reading its report.
+
+When to run it:
+
+1. **after `devmenu init`**: the prompt reads `config.yml` (projects folder, shared infrastructure,
+   the port ranges in its comments), so it has nothing to go on before `init`;
+2. **before the first `up`**, so overlapping ports and `name:` values are found before the stacks
+   break each other;
+3. later, when a new project appears, when stacks move to the shared infrastructure, or when
+   `devmenu doctor` shows many warnings.
+
+Order on a new machine: `devmenu init` → `devmenu doctor` → the agent → the changes from its report →
+`devmenu init` again if you keep a fixed project list → `devmenu doctor`. Open the agent in
+`projects_dir` and paste the prompt as the first message.
 
 ## Telegram webhook tunnel
 

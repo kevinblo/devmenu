@@ -184,3 +184,20 @@ def test_tunnel_token(tmp_path, monkeypatch):
 def test_help_runs():
     out = subprocess.run([sys.executable, devmenu.__file__, "--help"], capture_output=True, text=True)
     assert out.returncode == 0 and "devmenu doctor" in out.stdout
+
+
+def test_port_clashes():
+    clashes = devmenu.port_clashes([("a", [8000, 8000, 3000]), ("b", [8000]), ("shared/pg", [5432]), ("c", [5432, 1])])
+    assert clashes == {5432: ["shared/pg", "c"], 8000: ["a", "b"]}
+
+
+def test_unlisted_projects(tmp_path, monkeypatch):
+    for name in ("listed", "extra"):
+        (tmp_path / name / "deploy/local").mkdir(parents=True)
+        (tmp_path / name / "deploy/local/docker-compose.yml").write_text("services: {}\n")
+    (tmp_path / "alias").symlink_to(tmp_path / "listed")
+    cfg = devmenu.Config(tmp_path, devmenu.DEFAULT_COMPOSE, [{"path": "listed"}], None, [])
+    monkeypatch.setattr(devmenu, "CFG", cfg)
+    assert [p.name for p in devmenu.unlisted_projects(devmenu.load_registry())] == ["extra"]
+    monkeypatch.setattr(devmenu, "CFG", devmenu.Config(tmp_path, devmenu.DEFAULT_COMPOSE, None, None, []))
+    assert devmenu.unlisted_projects(devmenu.load_registry()) == []

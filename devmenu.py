@@ -221,7 +221,13 @@ RU: dict[str, str] = {
     "{name}: no `name:` in the compose file, the project is named after its folder ({folder})":
         "{name}: в compose-файле нет `name:`, проект назван по каталогу ({folder})",
     "{name}: compose name {compose} is also used by {other}": "{name}: имя compose {compose} уже у {other}",
-    "{name}: port {port} is also published by {other}": "{name}: порт {port} публикует и {other}",
+    "{name} (not in the list)": "{name} (нет в списке)",
+    "shared/{service}": "общая инфра/{service}",
+    "Port {port} is published by: {owners}": "Порт {port} публикуют: {owners}",
+    "Ports: no overlaps between {n} stacks": "Порты: пересечений нет (стеков: {n})",
+    "Port overlaps (the stacks cannot run at the same time; ports are set in each project's compose / .env):":
+        "Пересечения портов (такие стеки не поднять одновременно; порты задаются в compose / .env проекта):",
+    "  port {port}: {owners}": "  порт {port}: {owners}",
     "{name}: external network {net} does not exist (docker network create {net})":
         "{name}: нет внешней сети {net} (docker network create {net})",
     "{name}: bot {service} has an empty {var}": "{name}: у бота {service} пустой {var}",
@@ -547,6 +553,37 @@ def port_conflicts(p: Project) -> list[str]:
         elif port_busy(port):
             conflicts.append(tr("{port} is taken by a host process (ss -ltnp 'sport = :{port}')", port=port))
     return conflicts
+
+
+def shared_ports(compose: Path | None) -> list[tuple[str, list[int]]]:
+    """Published ports of the shared infrastructure as (owner, ports) pairs for port_clashes."""
+    if not compose:
+        return []
+    cfg = run(["docker", "compose", "-f", str(compose), "config", "--format", "json"])
+    if cfg.returncode != 0:
+        return []
+    return [(tr("shared/{service}", service=name),
+             [int(p["published"]) for p in svc.get("ports") or [] if p.get("published")])
+            for name, svc in (json.loads(cfg.stdout).get("services") or {}).items()]
+
+
+def port_clashes(owners: list[tuple[str, list[int]]]) -> dict[int, list[str]]:
+    """Published ports claimed by more than one owner (a project or a shared service). The host IP is
+    ignored on purpose: 127.0.0.1:8000 and 0.0.0.0:8000 still collide."""
+    seen: dict[int, list[str]] = {}
+    for owner, ports in owners:
+        for port in sorted(set(ports)):
+            seen.setdefault(port, []).append(owner)
+    return {port: who for port, who in sorted(seen.items()) if len(who) > 1}
+
+
+def unlisted_projects(projects: list[Project]) -> list[Project]:
+    """Stacks in projects_dir that an explicit `projects:` list leaves out. They can still be started
+    by hand and collide with listed ones, so doctor checks their ports and compose names too."""
+    if CFG.projects is None:
+        return []
+    known = {p.compose.resolve() for p in projects}
+    return [p for p in discover(CFG) if p.compose.resolve() not in known]
 
 
 def shared_status() -> dict[str, bool]:
@@ -1295,6 +1332,15 @@ def init_wizard() -> int:
             return 130
         shared = {"compose": tilde(shared_compose), "containers": chosen}
 
+    # Port overlaps between the found stacks: only reported, ports live in each project's compose
+    inspect_all(found)
+    clashes = port_clashes([(p.name, p.ports) for p in found if not p.error]
+                           + shared_ports(Path(os.path.expanduser(shared["compose"])) if shared else None))
+    if clashes:
+        console.print("[yellow]" + tr("Port overlaps (the stacks cannot run at the same time; ports are set in each project's compose / .env):") + "[/]")
+        for port, who in clashes.items():
+            console.print(tr("  port {port}: {owners}", port=port, owners=", ".join(who)))
+
     # 4. Write
     data: dict = {"projects_dir": tilde(projects_dir)}
     if compose_path != DEFAULT_COMPOSE:
@@ -1393,7 +1439,6 @@ def doctor() -> int:
     inspect_all(projects)
     networks = set(run(["docker", "network", "ls", "--format", "{{.Name}}"]).stdout.split())
     names: dict[str, str] = {}
-    ports: dict[int, str] = {}
     for p in projects:
         if p.error:
             fail(f"{p.name}: {project_error(p)}")
@@ -1408,11 +1453,6 @@ def doctor() -> int:
                     compose=p.compose_name, other=names[p.compose_name]))
             problems += 1
         names.setdefault(p.compose_name, p.name)
-        for port in p.ports:
-            if port in ports and ports[port] != p.name:
-                warn(tr("{name}: port {port} is also published by {other}", name=p.name, port=port, other=ports[port]))
-                problems += 1
-            ports.setdefault(port, p.name)
         for net in p.networks:
             if net not in networks:
                 fail(tr("{name}: external network {net} does not exist (docker network create {net})", name=p.name, net=net))
@@ -1428,6 +1468,24 @@ def doctor() -> int:
             extra = tr(", {n} webhook bot(s)", n=len(p.webhooks)) if p.webhooks else ""
             ok(tr("{name}: {services} services, {links} links", name=p.name,
                   services=len(p.services) + len(p.bot_services), links=len(p.links)) + extra)
+
+    # Ports and compose names across all stacks, the shared infrastructure and stacks missing from the list
+    unlisted = unlisted_projects(projects)
+    inspect_all(unlisted)
+    unlisted = [p for p in unlisted if not p.error]
+    for p in unlisted:
+        label = tr("{name} (not in the list)", name=p.name)
+        if p.compose_name in names:
+            fail(tr("{name}: compose name {compose} is also used by {other}", name=label,
+                    compose=p.compose_name, other=names[p.compose_name]))
+        names.setdefault(p.compose_name, label)
+    owners = [(p.name, p.ports) for p in projects if not p.error] + \
+        [(tr("{name} (not in the list)", name=p.name), p.ports) for p in unlisted] + shared_ports(CFG.shared_compose)
+    clashes = port_clashes(owners)
+    for port, who in clashes.items():
+        warn(tr("Port {port} is published by: {owners}", port=port, owners=", ".join(who)))
+    if not clashes:
+        ok(tr("Ports: no overlaps between {n} stacks", n=len(owners)))
     console.print(tr("Failures: {n}", n=failed) if failed else "[green]" + tr("All good") + "[/]")
     return 1 if failed else 0
 
