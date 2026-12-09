@@ -3,18 +3,31 @@
 **Mode: analysis only.** Do not create, change or delete anything in any project. Do not run
 `docker compose up`, `build`, `down`, `init.sh` or migrations. Allowed: reading files and commands
 without side effects: `docker compose -f … config`, `docker ps`, `docker network ls`, `devmenu doctor`,
-`devmenu status`, `ss -ltn`.
+`devmenu status`, `ss -ltn`, `git ls-files`, `git log`.
+
+Search only `projects_dir`, `~/.config/devmenu` and the files the config points at. Do not walk the whole
+disk (`find /`, `grep -r /`): it is slow and finds nothing useful.
+
+## Step 0: Docker
+
+Run `docker info` and `docker compose version`. If they fail, stop and report that first: what exactly
+does not work and how to fix it (WSL with Docker Desktop: Settings → Resources → WSL integration →
+enable this distribution). Ask whether to continue without Docker. Without it you cannot check that a
+compose file parses, which ports it publishes after variable substitution or which networks exist; in
+such a report mark every conclusion about ports and networks as unverified.
 
 ## Context
 
 devmenu is a menu for local docker-compose stacks. All it knows about a project is
 `<project>/deploy/local/docker-compose.yml`. Read the sources of the rules first:
 
-- the devmenu README (`README.md` in the devmenu repository), sections "Adding a project" and
+- the devmenu README: https://raw.githubusercontent.com/kevinblo/devmenu/main/README.md (fetch it with `curl -fsSL`; there may be no local copy, `uv tool install`
+  installs only the script), sections "Adding a project" and
   "Telegram webhook tunnel": compose format, labels, rules;
 - `~/.config/devmenu/config.yml`: `projects_dir`, the `projects:` list (if any), the shared
   infrastructure under `shared:`, and in the comments the per-project port ranges and the next free range;
-- the shared infrastructure compose file from `shared.compose`: its services, ports and network.
+- the shared infrastructure compose file from `shared.compose`: its services, ports and network. Under
+  WSL it may live on the Windows drive (`/mnt/c/…`): with Docker Desktop that is fine.
 
 ## What to check
 
@@ -41,6 +54,9 @@ to a folder you already checked is the same project: note it and skip it.
    - the code is mounted as a volume, and `build:` points at the right context;
    - `env_file`: the files exist, each has a `*.example` next to it, and no secrets are hard-coded in
      the compose file;
+   - secrets (passwords, tokens, keys) in **all** compose and env files of the project, not only in
+     `deploy/local`: if the file is in git (`git ls-files`, `git log -- <file>`), it is a top-priority
+     problem — the secret must be rotated, deleting it from the file does not remove it from history;
    - `init.sh`, if present: executable and idempotent (running it twice breaks nothing); if absent,
      whether one is needed (creating databases, buckets, seed data, generating `.env`);
    - what `devmenu doctor` says about the project.
