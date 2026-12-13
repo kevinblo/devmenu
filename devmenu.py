@@ -23,6 +23,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -42,6 +43,17 @@ LINK_PREFIX = "devmenu.link."
 WEBHOOK_LABEL = "devmenu.webhook"          # "/path|TOKEN_VAR[|SECRET_VAR]"
 TUNNEL_URL_RE = re.compile(r"https://[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com")  # not api.trycloudflare.com
 HOSTNAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+")
+# The shared infrastructure standard (README, "Shared infrastructure standard"): stacks reach shared
+# services over this external network under these host names; devmenu makes every machine match.
+SHARED_NETWORK = "devmenu-shared"
+STANDARD_HOSTS = ("postgres", "mysql", "redis", "rabbitmq", "minio")
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")      # docker network / service names
+ENV_HOST_RE = re.compile(r"([a-z0-9][a-z0-9_-]*)(?::\d+)?")  # DB_HOST=mysql or mysql:3306, no dots
+LOCAL_HOSTS = {"localhost", "host.docker.internal"}
+# URL schemes whose host is a server (an app's own scheme like myapp://callback is not)
+NETWORK_SCHEMES = {"http", "https", "ws", "wss", "postgres", "postgresql", "mysql", "mariadb", "redis", "rediss",
+                   "amqp", "amqps", "mongodb", "s3", "smtp", "smtps", "tcp"}
+UNSET_VAR_RE = re.compile(r'The "(\w+)" variable is not set')
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "devmenu"
 BUILD_STATE = STATE_DIR / "builds.json"
 TUNNEL_DIR = STATE_DIR / "tunnel"        # <compose project>/docker-compose.yml + nginx.conf
@@ -222,6 +234,41 @@ RU: dict[str, str] = {
         "{name}: в compose-файле нет `name:`, проект назван по каталогу ({folder})",
     "{name}: compose name {compose} is also used by {other}": "{name}: имя compose {compose} уже у {other}",
     "{name} (not in the list)": "{name} (нет в списке)",
+    "A value with a quote ' cannot be written safely: enter it by hand later.":
+        "Значение с кавычкой ' нельзя безопасно записать: впишите его потом вручную.",
+    "Cannot edit {path} safely: add these keys under shared: by hand:":
+        "Не получается безопасно изменить {path}: добавьте эти ключи в shared: вручную:",
+    "Check again: devmenu doctor": "Проверьте ещё раз: devmenu doctor",
+    "Created {file}: check the values copied from the example.": "Создан {file}: проверьте значения, скопированные из примера.",
+    "No shared infrastructure in the config: run devmenu init": "В конфиге нет общей инфраструктуры: запустите devmenu init",
+    "Shared infrastructure: {what}": "Общая инфраструктура: {what}",
+    "created the network {net}": "создана сеть {net}",
+    "Apply?": "Применить?",
+    "Apply? Reconnecting a service drops its open connections for a moment.":
+        "Применить? Переподключение сервиса на мгновение рвёт его открытые соединения.",
+    "{service} is on {net} as {names}": "{service} в {net} под именем {names}",
+    "Shared infrastructure: {err}": "Общая инфраструктура: {err}",
+    "Shared services are not running: devmenu applies the standard on the next up.":
+        "Общие сервисы не запущены: devmenu применит стандарт при следующем up.",
+    "Standard: shared services are on {nets} under their standard names":
+        "Стандарт: общие сервисы в {nets} под стандартными именами",
+    "Standard: {what} (fixed by devmenu doctor --fix or by the next up)":
+        "Стандарт: {what} (исправит devmenu doctor --fix или следующий up)",
+    "devmenu doctor --fix is interactive: run it in a terminal": "devmenu doctor --fix интерактивный: запустите его в терминале",
+    "network {net} does not exist": "нет сети {net}",
+    "skip": "пропустить",
+    "{name}: create {file} from {example}?": "{name}: создать {file} из {example}?",
+    "{name}: network {net} is not the standard {std}": "{name}: сеть {net}, а стандартная — {std}",
+    "{name}: no {file} (there is {example})": "{name}: нет {file} (есть {example})",
+    "{name}: variables without a value: {vars}": "{name}: переменные без значения: {vars}",
+    "{name}: {service} needs the host {host} ({var}), no shared service answers to it":
+        "{name}: {service} нужен хост {host} ({var}), но ни один общий сервис под этим именем не отвечает",
+    "{name}: {service} {var} points at {host}, not a standard host ({hosts})":
+        "{name}: {service} {var} указывает на {host}, а это не стандартный хост ({hosts})",
+    "{projects} need the host {host}. Which shared service is it?": "{projects}: нужен хост {host}. Какой это общий сервис?",
+    "{projects} use the network {net}, not {std}. Attach the shared infrastructure to {net} as well, until they move?":
+        "{projects}: используют сеть {net}, а не {std}. Подключить общую инфраструктуру и к {net}, пока проекты не переедут?",
+    "{service} is not on {net} as {names}": "{service} нет в {net} под именем {names}",
     "shared/{service}": "общая инфра/{service}",
     "Port {port} is published by: {owners}": "Порт {port} публикуют: {owners}",
     "Ports: no overlaps between {n} stacks": "Порты: пересечений нет (стеков: {n})",
@@ -296,6 +343,8 @@ class Project:
     webhooks: list[Webhook] = field(default_factory=list)   # labels devmenu.webhook[.<name>]
     networks: list[str] = field(default_factory=list)       # external networks the stack needs
     warnings: list[str] = field(default_factory=list)       # label problems, shown by menu and doctor
+    hosts: list[tuple[str, str, str]] = field(default_factory=list)  # (service, env var, host) outside the stack
+    unset_vars: list[str] = field(default_factory=list)     # ${VAR} without a value or default
     running: set[str] = field(default_factory=set)
     exited: set[str] = field(default_factory=set)
     health: dict[str, str] = field(default_factory=dict)    # service -> healthy | unhealthy | starting
@@ -351,6 +400,9 @@ class Config:
     lang: str | None = None
     tunnel_hostname: str | None = None    # named Cloudflare tunnel; None means quick tunnels
     tunnel_token_file: Path | None = None
+    shared_network: str = SHARED_NETWORK
+    shared_aliases: dict[str, str] = field(default_factory=dict)   # standard host -> shared service
+    legacy_networks: list[str] = field(default_factory=list)       # old network names still in use
 
 
 def load_config() -> Config:
@@ -370,6 +422,17 @@ def load_config() -> Config:
     def expand(v) -> Path:
         return Path(os.path.expandvars(os.path.expanduser(str(v))))
 
+    def names(key: str, values) -> list[str]:   # they become docker arguments: no options, no junk
+        bad = [v for v in values if not NAME_RE.fullmatch(str(v))]
+        if bad:
+            sys.exit(tr("devmenu: error in {path}: {err}", path=CONFIG, err=f"shared.{key}: {bad[0]!r}"))
+        return [str(v) for v in values]
+
+    aliases = shared.get("aliases") or {}
+    if not isinstance(aliases, dict):
+        sys.exit(tr("devmenu: error in {path}: {err}", path=CONFIG, err="shared.aliases"))
+    names("aliases", [*aliases, *aliases.values()])
+
     return Config(
         projects_dir=expand(data.get("projects_dir", "~/projects")),
         compose_path=str(data.get("compose_path", DEFAULT_COMPOSE)),
@@ -379,6 +442,9 @@ def load_config() -> Config:
         lang=data.get("lang"),
         tunnel_hostname=hostname,
         tunnel_token_file=expand(tunnel["token_file"]) if tunnel.get("token_file") else None,
+        shared_network=names("network", [shared.get("network") or SHARED_NETWORK])[0],
+        shared_aliases={str(k): str(v) for k, v in aliases.items()},
+        legacy_networks=names("legacy_networks", shared.get("legacy_networks") or []),
     )
 
 
@@ -425,9 +491,10 @@ def inspect(p: Project) -> Project:
         p.error = cfg.stderr.strip().splitlines()[-1] if cfg.stderr.strip() else "compose config failed"
         return p
     conf = json.loads(cfg.stdout)
+    p.unset_vars = sorted(set(UNSET_VAR_RE.findall(cfg.stderr)))
     p.compose_name = conf.get("name", "")
     p.services, p.bot_services, p.ports, p.links, p.builds, p.images = [], [], [], [], {}, {}
-    p.webhooks, p.warnings = [], []
+    p.webhooks, p.warnings, p.hosts = [], [], []
     p.networks = sorted(n.get("name") or key for key, n in (conf.get("networks") or {}).items()
                         if n and n.get("external"))
     for name, svc in conf.get("services", {}).items():
@@ -435,6 +502,10 @@ def inspect(p: Project) -> Project:
             p.builds[name] = svc["build"]
             p.images[name] = svc.get("image") or f"{p.compose_name}-{name}"
         (p.bot_services if svc.get("profiles") else p.services).append(name)
+        for var, val in (svc.get("environment") or {}).items():
+            host = env_host(var, val)
+            if host and host not in conf["services"]:
+                p.hosts.append((name, var, host))
         for port in svc.get("ports", []) or []:
             if port.get("published"):
                 p.ports.append(int(port["published"]))
@@ -479,6 +550,24 @@ DURATION_UNITS = {"second": 1, "minute": 60, "hour": 3600, "day": 86400, "week":
                   "month": 2592000, "year": 31536000}
 STATUS_RE = re.compile(r"Up (?:(\d+)|About an?|Less than a) (second|minute|hour|day|week|month|year)s?")
 HEALTH_RE = re.compile(r"\((healthy|unhealthy|health: starting)\)")
+
+
+def env_host(var: str, value) -> str | None:
+    """The docker host name an env var points at: DB_HOST=mysql, REDIS_URL=redis://redis:6379/0.
+    Dotted names (real domains), IPs and lists are not stack-internal hosts and give None."""
+    value = str(value or "").strip()
+    host = None
+    if "://" in value:
+        try:
+            url = urllib.parse.urlsplit(value)
+            host = url.hostname if url.scheme.split("+")[0] in NETWORK_SCHEMES else None
+        except ValueError:
+            return None
+    elif var.upper().endswith("HOST") and ENV_HOST_RE.fullmatch(value.lower()):
+        host = value.lower().split(":")[0]
+    if not host or host in LOCAL_HOSTS or not ENV_HOST_RE.fullmatch(host) or host.isdigit():
+        return None
+    return host
 
 
 def parse_status(status: str) -> tuple[int | None, str]:
@@ -586,6 +675,132 @@ def unlisted_projects(projects: list[Project]) -> list[Project]:
     return [p for p in discover(CFG) if p.compose.resolve() not in known]
 
 
+def contract_networks() -> list[str]:
+    return list(dict.fromkeys([CFG.shared_network, *CFG.legacy_networks]))
+
+
+def contract_aliases(services: list[str]) -> dict[str, str]:
+    """Standard host -> shared service: services already named like a standard host, then shared.aliases."""
+    aliases = {s: s for s in services if s in STANDARD_HOSTS}
+    aliases.update({h: s for h, s in CFG.shared_aliases.items() if s in services})
+    return aliases
+
+
+def contract_plan(networks: list[str], existing: set[str], attached: dict[str, dict[str, dict[str, set[str]]]],
+                  aliases: dict[str, str]) -> list[tuple]:
+    """Steps that put every running shared service on every standard network under its standard names.
+    attached: service -> network -> {"aliases": set by whoever connected it, "names": all its DNS names}.
+    A service already on a network without a needed name is reconnected keeping its old aliases
+    (compose gives the service name as one), because docker cannot add an alias in place."""
+    plan: list[tuple] = [("create", net) for net in networks if net not in existing]
+    for svc in sorted(attached):
+        wanted = {h for h, s in aliases.items() if s == svc}
+        for net in networks:
+            have = attached[svc].get(net)
+            if have is None:
+                plan.append(("connect", svc, net, sorted(wanted)))
+            elif not wanted <= have["names"]:
+                plan.append(("reconnect", svc, net, sorted(wanted | have["aliases"])))
+    return plan
+
+
+def shared_container_ids() -> dict[str, str]:
+    """Running shared services -> container id."""
+    ids = {}
+    for svc in CFG.shared_containers:
+        if CFG.shared_compose:
+            cmd = ["docker", "compose", "-f", str(CFG.shared_compose), "ps", "-q", "--status", "running", svc]
+        else:
+            cmd = ["docker", "ps", "-q", "--filter", f"name=^{re.escape(svc)}$"]
+        out = run(cmd).stdout.split()
+        if out:
+            ids[svc] = out[0]
+    return ids
+
+
+def contract_state() -> tuple[dict[str, str], list[tuple]]:
+    """(running shared services -> container id, steps still missing on this machine)."""
+    ids = shared_container_ids()
+    if not ids:
+        return ids, []
+    existing = set(run(["docker", "network", "ls", "--format", "{{.Name}}"]).stdout.split())
+    attached = {}
+    for svc, cid in ids.items():
+        out = run(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", cid]).stdout
+        nets = json.loads(out or "null") or {}
+        attached[svc] = {net: {"aliases": set(v.get("Aliases") or []),
+                               "names": set(v.get("Aliases") or []) | set(v.get("DNSNames") or [])}
+                         for net, v in nets.items()}
+    return ids, contract_plan(contract_networks(), existing, attached, contract_aliases(list(ids)))
+
+
+def plan_text(step: tuple) -> str:
+    if step[0] == "create":
+        return tr("network {net} does not exist", net=step[1])
+    _, svc, net, names = step
+    return tr("{service} is not on {net} as {names}", service=svc, net=net, names=", ".join(names) or svc)
+
+
+def done_text(step: tuple) -> str:
+    if step[0] == "create":
+        return tr("created the network {net}", net=step[1])
+    _, svc, net, names = step
+    return tr("{service} is on {net} as {names}", service=svc, net=net, names=", ".join(names) or svc)
+
+
+def apply_contract() -> list[str]:
+    """Bring this machine to the standard; returns what failed. Runs before every up, so the names
+    come back after the shared containers are recreated."""
+    ids, plan = contract_state()
+    errors = []
+    for step in plan:
+        if step[0] == "create":
+            cmds = [["docker", "network", "create", step[1]]]
+        else:
+            kind, svc, net, names = step
+            cmds = [["docker", "network", "disconnect", net, ids[svc]]] if kind == "reconnect" else []
+            cmds.append(["docker", "network", "connect", *[a for n in names for a in ("--alias", n)], net, ids[svc]])
+        for cmd in cmds:
+            res = run(cmd)
+            if res.returncode != 0:
+                errors.append(f"{plan_text(step)}: {(res.stderr.strip().splitlines() or [''])[-1]}")
+                break
+        else:
+            console.print("[dim]" + tr("Shared infrastructure: {what}", what=done_text(step)) + "[/]")
+    return errors
+
+
+def update_shared_block(text: str, values: dict) -> str:
+    """config.yml text with these keys set in the top-level `shared:` block; comments and everything
+    else stay as they are. Values are written as JSON, which is valid YAML and never re-typed
+    (a network called `on` stays a string)."""
+    lines = text.splitlines()
+    new = [f"  {k}: {json.dumps(v, ensure_ascii=False)}" for k, v in values.items()]
+    start = next((i for i, line in enumerate(lines) if re.match(r"shared:", line)), None)
+    if start is None:
+        return text.rstrip("\n") + "\n\nshared:\n" + "\n".join(new) + "\n"
+    if not re.fullmatch(r"shared:\s*(#.*)?", lines[start]):
+        raise ValueError("shared: is written in flow style")
+    last, i = start, start + 1
+    while i < len(lines) and (not lines[i].strip() or lines[i][0] in " \t#"):
+        if lines[i].strip() and lines[i][0] in " \t" and not lines[i].lstrip().startswith("#"):
+            last = i
+        i += 1
+    body, i = [], start + 1
+    while i <= last:
+        line = lines[i]
+        m = re.match(r"(\s+)([\w-]+):", line)
+        if m and m.group(2) in values:   # drop the key and its nested lines
+            indent = len(m.group(1))
+            i += 1
+            while i <= last and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > indent):
+                i += 1
+            continue
+        body.append(line)
+        i += 1
+    return "\n".join(lines[:start + 1] + body + new + lines[last + 1:]) + "\n"
+
+
 def shared_status() -> dict[str, bool]:
     """Shared infra services -> running or not. With a compose file, look at that compose's services
     (the container name may differ); without one, at container names."""
@@ -624,6 +839,14 @@ def stream(cmd: list[str], cwd: Path | None = None) -> int:
 
 
 def ensure_shared() -> bool:
+    ok = start_shared()
+    if ok:
+        for err in apply_contract():
+            console.print("[yellow]" + tr("Shared infrastructure: {err}", err=err) + "[/]")
+    return ok
+
+
+def start_shared() -> bool:
     missing = [c for c, ok in shared_status().items() if not ok]
     if not missing:
         return True
@@ -1375,8 +1598,135 @@ def init_wizard() -> int:
     return 0
 
 
-def doctor() -> int:
-    """devmenu doctor: check the environment, the config and every project; exit 1 on failures."""
+def missing_env(p: Project) -> list[tuple[Path, Path]]:
+    """(.env, .env.example) pairs of a project where the example exists and the .env does not: in the
+    project root (the app reads it), and next to the compose file only when compose reports unset
+    variables (there .env just overrides defaults and is optional)."""
+    pairs = []
+    for folder in dict.fromkeys([p.root, *([p.compose.parent] if p.unset_vars else [])]):
+        if (folder / ".env.example").is_file() and not (folder / ".env").exists():
+            pairs.append((folder / ".env", folder / ".env.example"))
+    return pairs
+
+
+ENV_SAFE_RE = re.compile(r"[A-Za-z0-9_./:@+,=-]*")
+SECRET_RE = re.compile(r"PASS|SECRET|TOKEN|KEY", re.I)
+
+
+def create_env(env: Path, example: Path) -> bool | None:
+    """Copy .env.example to .env (0600), asking for every empty value. None: the user cancelled."""
+    out = []
+    for line in example.read_text().splitlines():
+        m = re.match(r"\s*(?:export\s+)?([A-Za-z_]\w*)=(.*)$", line)
+        if m and m.group(2).strip() in ("", "''", '""'):
+            ask = questionary.password if SECRET_RE.search(m.group(1)) else questionary.text
+            while True:
+                value = ask(f"{env}: {m.group(1)} =").ask()
+                if value is None:
+                    return None
+                if "'" not in value or ENV_SAFE_RE.fullmatch(value):
+                    break
+                console.print("[red]" + tr("A value with a quote ' cannot be written safely: enter it by hand later.") + "[/]")
+            line = f"{m.group(1)}={value if ENV_SAFE_RE.fullmatch(value) else repr_env(value)}"
+        out.append(line)
+    try:
+        fd = os.open(env, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(out) + "\n")
+    console.print("[green]" + tr("Created {file}: check the values copied from the example.", file=env) + "[/]")
+    return True
+
+
+def repr_env(value: str) -> str:
+    return f"'{value}'"     # literal in compose and dotenv parsers; values with ' are refused above
+
+
+def save_shared(values: dict) -> bool:
+    """Write keys of `shared:` into config.yml, keeping its comments; the old file goes to config.yml.bak."""
+    text = CONFIG.read_text() if CONFIG.exists() else ""
+    by_hand = tr("Cannot edit {path} safely: add these keys under shared: by hand:", path=CONFIG) + \
+        "\n" + "\n".join(f"  {k}: {json.dumps(v, ensure_ascii=False)}" for k, v in values.items())
+    try:
+        new = update_shared_block(text, values)
+        old_data, new_data = yaml.safe_load(text) or {}, yaml.safe_load(new) or {}
+    except (ValueError, yaml.YAMLError):
+        console.print("[red]" + by_hand + "[/]")
+        return False
+    old_shared, new_shared = old_data.pop("shared", None) or {}, new_data.pop("shared", None) or {}
+    if old_data != new_data or new_shared != {**old_shared, **values}:
+        console.print("[red]" + by_hand + "[/]")
+        return False
+    if CONFIG.exists():
+        CONFIG.with_name("config.yml.bak").write_text(text)
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(new)
+    CFG.shared_aliases = dict(values.get("aliases", CFG.shared_aliases))
+    CFG.legacy_networks = list(values.get("legacy_networks", CFG.legacy_networks))
+    console.print("[green]" + tr("Saved: {path}", path=CONFIG) + "[/]")
+    return True
+
+
+def fix_wizard(projects: list[Project]) -> None:
+    """doctor --fix: bring this machine to the shared infrastructure standard, asking where it
+    cannot guess, and create missing .env files. Project files other than .env are never touched."""
+    if not sys.stdin.isatty():
+        print(tr("devmenu doctor --fix is interactive: run it in a terminal"))
+        return
+    console.rule("[bold]devmenu doctor --fix[/]")
+    services = CFG.shared_containers
+    if not services:
+        console.print(tr("No shared infrastructure in the config: run devmenu init"))
+    else:
+        aliases, legacy = dict(CFG.shared_aliases), list(CFG.legacy_networks)
+        known = contract_aliases(services)
+        hosts: dict[str, set[str]] = {}
+        nets: dict[str, set[str]] = {}
+        for p in projects:
+            for _, _, host in p.hosts:
+                if host in STANDARD_HOSTS and host not in known:
+                    hosts.setdefault(host, set()).add(p.name)
+            for net in p.networks:
+                if net not in contract_networks() and NAME_RE.fullmatch(net):   # it becomes a docker argument
+                    nets.setdefault(net, set()).add(p.name)
+        skip = tr("skip")
+        for host, who in sorted(hosts.items()):
+            answer = questionary.select(tr("{projects} need the host {host}. Which shared service is it?",
+                                           projects=", ".join(sorted(who)), host=host),
+                                        choices=[*services, skip]).ask()
+            if answer is None:
+                return
+            if answer != skip:
+                aliases[host] = answer
+        for net, who in sorted(nets.items()):
+            if confirm(tr("{projects} use the network {net}, not {std}. Attach the shared infrastructure to {net} as well, until they move?",
+                          projects=", ".join(sorted(who)), net=net, std=CFG.shared_network), default=True):
+                legacy.append(net)
+        if aliases != CFG.shared_aliases or legacy != CFG.legacy_networks:
+            save_shared({"aliases": aliases, "legacy_networks": legacy})
+        _, plan = contract_state()
+        if not shared_container_ids():
+            console.print(tr("Shared services are not running: devmenu applies the standard on the next up."))
+        elif plan:
+            for step in plan:
+                console.print(f"  • {plan_text(step)}")
+            reconnect = any(step[0] == "reconnect" for step in plan)
+            if confirm(tr("Apply? Reconnecting a service drops its open connections for a moment.") if reconnect
+                       else tr("Apply?"), default=True):
+                for err in apply_contract():
+                    console.print("[red]" + tr("Shared infrastructure: {err}", err=err) + "[/]")
+    for p in projects:
+        for env, example in missing_env(p):
+            if confirm(tr("{name}: create {file} from {example}?", name=p.name, file=env, example=example.name),
+                       default=True) and create_env(env, example) is None:
+                return
+    console.print(tr("Done") + ". " + tr("Check again: devmenu doctor"))
+
+
+def doctor(fix: bool = False) -> int:
+    """devmenu doctor: check the environment, the config and every project; exit 1 on failures.
+    With fix, then run fix_wizard."""
     failed = 0
 
     def ok(msg: str) -> None:
@@ -1426,6 +1776,11 @@ def doctor() -> int:
     for name, running in shared_status().items():
         if not running:
             warn(tr("Shared service {name} is not running", name=name))
+    ids, plan = contract_state() if CFG.shared_containers else ({}, [])
+    for step in plan:
+        warn(tr("Standard: {what} (fixed by devmenu doctor --fix or by the next up)", what=plan_text(step)))
+    if ids and not plan:
+        ok(tr("Standard: shared services are on {nets} under their standard names", nets=", ".join(contract_networks())))
     if CFG.tunnel_hostname:
         if tunnel_token():
             ok(tr("Named tunnel: {host}", host=CFG.tunnel_hostname))
@@ -1454,9 +1809,28 @@ def doctor() -> int:
             problems += 1
         names.setdefault(p.compose_name, p.name)
         for net in p.networks:
-            if net not in networks:
-                fail(tr("{name}: external network {net} does not exist (docker network create {net})", name=p.name, net=net))
+            if net != CFG.shared_network:
+                warn(tr("{name}: network {net} is not the standard {std}", name=p.name, net=net, std=CFG.shared_network))
                 problems += 1
+                if net not in networks and net not in contract_networks():
+                    fail(tr("{name}: external network {net} does not exist (docker network create {net})",
+                            name=p.name, net=net))
+        known = contract_aliases(CFG.shared_containers)
+        for svc, var, host in p.hosts:
+            if host in STANDARD_HOSTS and host not in known:
+                warn(tr("{name}: {service} needs the host {host} ({var}), no shared service answers to it",
+                        name=p.name, service=svc, host=host, var=var))
+                problems += 1
+            elif host not in STANDARD_HOSTS and host not in known:
+                warn(tr("{name}: {service} {var} points at {host}, not a standard host ({hosts})",
+                        name=p.name, service=svc, var=var, host=host, hosts=", ".join(STANDARD_HOSTS)))
+                problems += 1
+        if p.unset_vars:
+            warn(tr("{name}: variables without a value: {vars}", name=p.name, vars=", ".join(p.unset_vars)))
+            problems += 1
+        for env, example in missing_env(p):
+            warn(tr("{name}: no {file} (there is {example})", name=p.name, file=env, example=example.name))
+            problems += 1
         for warning in p.warnings:
             warn(f"{p.name}: {warning}")
             problems += 1
@@ -1487,6 +1861,8 @@ def doctor() -> int:
     if not clashes:
         ok(tr("Ports: no overlaps between {n} stacks", n=len(owners)))
     console.print(tr("Failures: {n}", n=failed) if failed else "[green]" + tr("All good") + "[/]")
+    if fix:
+        fix_wizard([p for p in projects if not p.error] + unlisted)
     return 1 if failed else 0
 
 
@@ -1495,6 +1871,7 @@ USAGE = {
 devmenu                 interactive menu
 devmenu init            first-time setup (projects folder, shared infra) → ~/.config/devmenu/config.yml
 devmenu doctor          check Docker, the config and every project (why isn't my project listed?)
+                        (--fix: bring this machine to the shared infrastructure standard, create .env)
 devmenu status          overview table
 devmenu up <project>    start a stack       (--bots: with bots, --build: rebuild images,
                         --no-tunnel: without the webhook tunnel)
@@ -1506,6 +1883,7 @@ devmenu tunnel <project> [stop]  webhook tunnel for a bot behind NAT (label devm
 devmenu                 интерактивное меню
 devmenu init            первая настройка (папка проектов, общая инфра) → ~/.config/devmenu/config.yml
 devmenu doctor          проверить Docker, конфиг и каждый проект (почему проект не виден?)
+                        (--fix — привести машину к стандарту общей инфраструктуры, создать .env)
 devmenu status          таблица состояний
 devmenu up <проект>     поднять стек        (--bots — с ботами, --build — пересобрать образы,
                         --no-tunnel — без webhook-туннеля)
@@ -1525,7 +1903,7 @@ def cli(argv: list[str]) -> int:
     if cmd == "init":
         return init_wizard()
     if cmd == "doctor":
-        return doctor()
+        return doctor(fix="--fix" in argv)
     projects = load_registry()
     if cmd == "status":
         inspect_all(projects)

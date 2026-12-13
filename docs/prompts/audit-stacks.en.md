@@ -44,8 +44,12 @@ to a folder you already checked is the same project: note it and skip it.
    - `docker compose config` passes; if not, quote the last line of the error;
    - ports are published through a variable with a default from the project's range and do not overlap
      with other stacks or the shared infrastructure (`127.0.0.1:8000` and `0.0.0.0:8000` overlap too);
-   - databases, Redis, brokers and S3 come from the shared infrastructure over the external network
-     instead of being started again inside the stack, unless there is a reason (write the reason down);
+   - databases, Redis, brokers and S3 come from the shared infrastructure instead of being started
+     again inside the stack, unless there is a reason (write the reason down), and follow the standard
+     (README, "Shared infrastructure standard"): the external network `devmenu-shared`, the hosts
+     `postgres`, `mysql`, `redis`, `rabbitmq`, `minio`. Other names (`infra_shared`, `DB_HOST: mariadb`)
+     are deviations: propose the replacement; leave what is a machine matter, not a project matter, to
+     `devmenu doctor --fix`;
    - external networks exist (`docker network ls`);
    - services opened in a browser have `devmenu.link.NN: "Short|URL"`, and the port in the URL is the
      one in `ports:`;

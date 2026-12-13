@@ -23,6 +23,12 @@ compose_path: deploy/local/docker-compose.yml
 # shared:
 #   compose: ~/docker-compose.yaml
 #   containers: [postgres, redis, rabbitmq, minio]          # service names in that compose file
+#   # The standard (README, “Shared infrastructure standard”): projects use the network
+#   # devmenu-shared and the hosts postgres, mysql, redis, rabbitmq, minio. `devmenu doctor --fix`
+#   # fills these two keys; devmenu reapplies them before every `up`.
+#   network: devmenu-shared                                 # the default; change only if you must
+#   aliases: {mysql: mariadb}                               # standard host -> your service
+#   legacy_networks: [infra_shared]                         # old names still used by some projects
 
 # Webhook tunnel with a fixed address (a Cloudflare named tunnel) instead of a new
 # *.trycloudflare.com URL on every start. Setup: README, “Fixed address: a named tunnel”.

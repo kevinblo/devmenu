@@ -98,6 +98,7 @@ so `uv` fetches Python and the dependencies on the first run; `init` offers to l
 devmenu                         interactive menu
 devmenu init                    first-time setup
 devmenu doctor                  check Docker, the config and every project
+devmenu doctor --fix            bring this machine to the shared infrastructure standard, create .env
 devmenu status                  overview table
 devmenu up <project>            start a stack (--bots, --build, --no-tunnel)
 devmenu down <project>          stop a stack
@@ -120,6 +121,8 @@ compose_path: deploy/local/docker-compose.yml   # where the stack lives inside a
 shared:
   compose: ~/docker-compose.yaml
   containers: [postgres, redis]                 # service names in that compose file
+  # aliases: {mysql: mariadb}                   # standard host -> your service (doctor --fix writes these)
+  # legacy_networks: [infra_shared]             # old network names, until the projects move
 ```
 
 ## Adding a project
@@ -137,6 +140,8 @@ services:
       - ../..:/app                 # mount the code: edits need no rebuild
     ports:
       - "${BACKEND_PORT:-10100}:8000"   # a port from the project's own range, overridable in .env
+    environment:
+      DB_HOST: postgres            # a standard host name, see "Shared infrastructure standard"
     networks: [default, shared]
     labels:
       devmenu.link.01: "Site|http://localhost:${BACKEND_PORT:-10100}/"
@@ -152,9 +157,9 @@ services:
     #   devmenu.webhook: "/webhook|TELEGRAM_BOT_TOKEN|TELEGRAM_WEBHOOK_SECRET"
 
 networks:
-  shared:                          # network of your shared infrastructure
+  shared:                          # the standard network of the shared infrastructure
     external: true
-    name: infra_shared
+    name: devmenu-shared
 ```
 
 Rules:
@@ -176,6 +181,42 @@ Rules:
   check also covers the shared infrastructure and, with an explicit `projects:` list, the stacks in
   `projects_dir` left out of it: they can still be started by hand. A symlinked folder counts as the
   same project.
+
+### Shared infrastructure standard
+
+Two people run the same project on two machines whose shared infrastructure differs: a network
+named `infra_shared` here and `home_shared-net` there, MySQL as `mysql` here and `mariadb` there.
+After every `git pull` the stack breaks on one of them. devmenu fixes this with one convention instead
+of per-machine edits to the projects:
+
+- **projects** reach shared services over the external network **`devmenu-shared`**, by the standard
+  host names **`postgres`, `mysql`, `redis`, `rabbitmq`, `minio`**;
+- **devmenu** makes every machine answer to those names: it creates the network, attaches the running
+  shared services to it and gives each the standard name as a network alias (`mariadb` also answers
+  as `mysql`).
+
+Where it lives: the standard itself is fixed in devmenu. How a machine meets it is in that machine's
+`config.yml`, under `shared:` (`aliases`, `legacy_networks`), never in a project. What a project needs
+is in its compose file.
+
+`devmenu doctor` reports both sides: shared services that are not on the network under their names,
+and projects that use another network or a non-standard host (`DB_HOST: mariadb`), or lack a `.env`
+next to a `.env.example` in their root. `devmenu doctor --fix` asks what it cannot guess ("shop
+needs the host mysql: which shared service is it?") and writes the answers to `config.yml`, keeping
+its comments; the old file goes to `config.yml.bak`. It also offers to attach the shared
+infrastructure to an old network a project still uses (`legacy_networks`), so the project runs
+before it is migrated, and to create a missing `.env` from its example, asking for the empty values.
+Project files other than `.env` are never changed.
+
+Gotchas:
+
+- Network aliases live in the container, not in the image or the compose file: recreating a shared
+  container loses them. devmenu reapplies the standard before every `up`, so this heals itself.
+- Docker cannot add an alias to a network a container is already on: devmenu reconnects it and keeps
+  its old aliases. That drops the service's open connections for a moment, so `doctor --fix` asks
+  first.
+- `legacy_networks` is a bridge, not a destination: `doctor` keeps warning about such projects until
+  their compose uses `devmenu-shared`.
 
 ### The easy way: set up all projects with an AI agent
 
