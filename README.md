@@ -205,7 +205,9 @@ next to a `.env.example` in their root. `devmenu doctor --fix` asks what it cann
 needs the host mysql: which shared service is it?") and writes the answers to `config.yml`, keeping
 its comments; the old file goes to `config.yml.bak`. It also offers to attach the shared
 infrastructure to an old network a project still uses (`legacy_networks`), so the project runs
-before it is migrated, and to create a missing `.env` from its example, asking for the empty values.
+before it is migrated, and to create a missing `.env` from its example, asking for the empty values (not for a project with an
+`init.sh`: that script writes its `.env` itself, with generated passwords, so `doctor` points to Init
+instead; and only for projects in your list).
 Project files other than `.env` are never changed.
 
 In the shared infrastructure's own compose file, declare the network as external and give the

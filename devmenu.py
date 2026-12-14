@@ -261,6 +261,7 @@ RU: dict[str, str] = {
     "{name}: create {file} from {example}?": "{name}: создать {file} из {example}?",
     "{name}: network {net} is not the standard {std}": "{name}: сеть {net}, а стандартная — {std}",
     "{name}: no {file} (there is {example})": "{name}: нет {file} (есть {example})",
+    ": run Init, its init.sh creates it": ": запустите Init, его создаёт init.sh",
     "{name}: variables without a value: {vars}": "{name}: переменные без значения: {vars}",
     "{name}: {service} {var} is the address {host}: it exists on one machine only, use a host name":
         "{name}: {service} {var} — адрес {host}: он есть только на одной машине, нужно имя хоста",
@@ -1705,9 +1706,10 @@ def save_shared(values: dict) -> bool:
     return True
 
 
-def fix_wizard(projects: list[Project]) -> None:
+def fix_wizard(projects: list[Project], env_projects: list[Project]) -> None:
     """doctor --fix: bring this machine to the shared infrastructure standard, asking where it
-    cannot guess, and create missing .env files. Project files other than .env are never touched."""
+    cannot guess, and create missing .env files of env_projects. Project files other than .env are
+    never touched."""
     if not sys.stdin.isatty():
         print(tr("devmenu doctor --fix is interactive: run it in a terminal"))
         return
@@ -1753,7 +1755,9 @@ def fix_wizard(projects: list[Project]) -> None:
                        else tr("Apply?"), default=True):
                 for err in apply_contract():
                     console.print("[red]" + tr("Shared infrastructure: {err}", err=err) + "[/]")
-    for p in projects:
+    for p in env_projects:
+        if p.init_script.exists():
+            continue      # its init.sh writes .env itself, with generated secrets: a copy of the example is worse
         for env, example in missing_env(p):
             if confirm(tr("{name}: create {file} from {example}?", name=p.name, file=env, example=example.name),
                        default=True) and create_env(env, example) is None:
@@ -1875,7 +1879,8 @@ def doctor(fix: bool = False) -> int:
             warn(tr("{name}: variables without a value: {vars}", name=p.name, vars=", ".join(p.unset_vars)))
             problems += 1
         for env, example in missing_env(p):
-            warn(tr("{name}: no {file} (there is {example})", name=p.name, file=env, example=example.name))
+            warn(tr("{name}: no {file} (there is {example})", name=p.name, file=env, example=example.name)
+                 + (tr(": run Init, its init.sh creates it") if p.init_script.exists() else ""))
             problems += 1
         for warning in p.warnings:
             warn(f"{p.name}: {warning}")
@@ -1908,7 +1913,8 @@ def doctor(fix: bool = False) -> int:
         ok(tr("Ports: no overlaps between {n} stacks", n=len(owners)))
     console.print(tr("Failures: {n}", n=failed) if failed else "[green]" + tr("All good") + "[/]")
     if fix:
-        fix_wizard([p for p in projects if not p.error] + unlisted)
+        listed = [p for p in projects if not p.error]
+        fix_wizard(listed + unlisted, env_projects=listed)   # .env only for the projects you work with
     return 1 if failed else 0
 
 
