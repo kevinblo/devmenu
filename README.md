@@ -208,8 +208,28 @@ infrastructure to an old network a project still uses (`legacy_networks`), so th
 before it is migrated, and to create a missing `.env` from its example, asking for the empty values.
 Project files other than `.env` are never changed.
 
+In the shared infrastructure's own compose file, declare the network as external and give the
+containers that are not named after a standard host a permanent alias:
+
+```yaml
+services:
+  mariadb:
+    networks:
+      shared:
+        aliases: [mysql]
+networks:
+  shared:
+    external: true
+    name: devmenu-shared   # devmenu creates it before starting the shared services
+```
+
 Gotchas:
 
+- **The network must be external.** If the shared compose owns `devmenu-shared` (no `external: true`)
+  and devmenu created it first (any `up` does), compose refuses the network it did not create, and the
+  other way round. With `external: true` the order does not matter. Without devmenu, create it once:
+  `docker network create devmenu-shared`. `doctor` warns about a shared compose that owns it.
+- **No IP addresses in projects.** `DB_HOST=192.168.1.44` works on one machine only; `doctor` flags it.
 - Network aliases live in the container, not in the image or the compose file: recreating a shared
   container loses them. devmenu reapplies the standard before every `up`, so this heals itself.
 - Docker cannot add an alias to a network a container is already on: devmenu reconnects it and keeps

@@ -12,6 +12,11 @@ import devmenu
     ("DATABASE_URL", "postgres://u:p%40ss@postgres:5432/db", "postgres"),
     ("SMTP_HOST", "smtp.example.com", None),          # a real domain
     ("DB_HOST", "127.0.0.1", None),
+    ("DB_HOST", "192.168.1.44", "192.168.1.44"),       # tied to one machine: doctor flags it
+    ("DB_HOST", "192.168.1.44:5432", "192.168.1.44"),
+    ("DATABASE_URL", "postgres://u:p@10.0.0.5/db", "10.0.0.5"),
+    ("DB_HOST", "::1", None),
+    ("DB_HOST", "0.0.0.0", None),
     ("DB_HOST", "localhost", None),
     ("DB_HOST", "host.docker.internal", None),
     ("BUSINESS_HOST", "127.0.0.1:10400,localhost:10400", None),   # a list, not a host
@@ -122,3 +127,8 @@ def test_env_host_ignores_app_schemes(value):
 
 def test_env_host_scheme_with_driver():
     assert devmenu.env_host("DATABASE_URL", "postgresql+asyncpg://u:p@postgres/db") == "postgres"
+
+
+def test_network_aliases():
+    attached = {"mariadb": {"devmenu-shared": net("mariadb", "mysql")}, "redis": {"other": net("redis")}}
+    assert devmenu.network_aliases(attached, "devmenu-shared") == {"mysql": "mariadb"}

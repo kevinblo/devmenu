@@ -13,6 +13,7 @@ https://github.com/kevinblo/devmenu — Apache-2.0.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -261,6 +262,10 @@ RU: dict[str, str] = {
     "{name}: network {net} is not the standard {std}": "{name}: сеть {net}, а стандартная — {std}",
     "{name}: no {file} (there is {example})": "{name}: нет {file} (есть {example})",
     "{name}: variables without a value: {vars}": "{name}: переменные без значения: {vars}",
+    "{name}: {service} {var} is the address {host}: it exists on one machine only, use a host name":
+        "{name}: {service} {var} — адрес {host}: он есть только на одной машине, нужно имя хоста",
+    "{path}: declare the network {net} as external: true, or compose and devmenu will both try to own it":
+        "{path}: объявите сеть {net} как external: true, иначе её будут создавать и compose, и devmenu",
     "{name}: {service} needs the host {host} ({var}), no shared service answers to it":
         "{name}: {service} нужен хост {host} ({var}), но ни один общий сервис под этим именем не отвечает",
     "{name}: {service} {var} points at {host}, not a standard host ({hosts})":
@@ -553,8 +558,9 @@ HEALTH_RE = re.compile(r"\((healthy|unhealthy|health: starting)\)")
 
 
 def env_host(var: str, value) -> str | None:
-    """The docker host name an env var points at: DB_HOST=mysql, REDIS_URL=redis://redis:6379/0.
-    Dotted names (real domains), IPs and lists are not stack-internal hosts and give None."""
+    """The host an env var points at: DB_HOST=mysql, REDIS_URL=redis://redis:6379/0, or an IP address
+    (DB_HOST=192.168.1.44: tied to one machine, so doctor flags it). Loopback, real domains and lists
+    give None."""
     value = str(value or "").strip()
     host = None
     if "://" in value:
@@ -563,11 +569,26 @@ def env_host(var: str, value) -> str | None:
             host = url.hostname if url.scheme.split("+")[0] in NETWORK_SCHEMES else None
         except ValueError:
             return None
-    elif var.upper().endswith("HOST") and ENV_HOST_RE.fullmatch(value.lower()):
-        host = value.lower().split(":")[0]
-    if not host or host in LOCAL_HOSTS or not ENV_HOST_RE.fullmatch(host) or host.isdigit():
+    elif var.upper().endswith("HOST") and "," not in value and " " not in value:
+        host = value.lower()
+        if host.count(":") == 1:             # host:port; more colons is an IPv6 address
+            host = host.split(":")[0]
+        host = host.strip("[]")
+    if not host or host in LOCAL_HOSTS:
         return None
-    return host
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host if ENV_HOST_RE.fullmatch(host) and not host.isdigit() else None
+    return None if ip.is_loopback or ip.is_unspecified else str(ip)
+
+
+def is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
 
 
 def parse_status(status: str) -> tuple[int | None, str]:
@@ -718,11 +739,19 @@ def shared_container_ids() -> dict[str, str]:
     return ids
 
 
-def contract_state() -> tuple[dict[str, str], list[tuple]]:
-    """(running shared services -> container id, steps still missing on this machine)."""
+def network_aliases(attached: dict[str, dict[str, dict[str, set[str]]]], network: str) -> dict[str, str]:
+    """Standard host -> service, from the aliases the services already have on the standard network
+    (the shared compose gives them, e.g. mariadb: aliases [mysql])."""
+    return {a: svc for svc, nets in attached.items()
+            for a in sorted(nets.get(network, {}).get("aliases", set())) if a in STANDARD_HOSTS}
+
+
+def contract_state() -> tuple[dict[str, str], list[tuple], dict[str, str]]:
+    """(running shared services -> container id, steps still missing on this machine,
+    standard host -> service as this machine answers it)."""
     ids = shared_container_ids()
     if not ids:
-        return ids, []
+        return ids, [], contract_aliases(CFG.shared_containers)
     existing = set(run(["docker", "network", "ls", "--format", "{{.Name}}"]).stdout.split())
     attached = {}
     for svc, cid in ids.items():
@@ -731,7 +760,8 @@ def contract_state() -> tuple[dict[str, str], list[tuple]]:
         attached[svc] = {net: {"aliases": set(v.get("Aliases") or []),
                                "names": set(v.get("Aliases") or []) | set(v.get("DNSNames") or [])}
                          for net, v in nets.items()}
-    return ids, contract_plan(contract_networks(), existing, attached, contract_aliases(list(ids)))
+    aliases = {**network_aliases(attached, CFG.shared_network), **contract_aliases(list(ids))}
+    return ids, contract_plan(contract_networks(), existing, attached, aliases), aliases
 
 
 def plan_text(step: tuple) -> str:
@@ -751,7 +781,7 @@ def done_text(step: tuple) -> str:
 def apply_contract() -> list[str]:
     """Bring this machine to the standard; returns what failed. Runs before every up, so the names
     come back after the shared containers are recreated."""
-    ids, plan = contract_state()
+    ids, plan, _ = contract_state()
     errors = []
     for step in plan:
         if step[0] == "create":
@@ -839,6 +869,13 @@ def stream(cmd: list[str], cwd: Path | None = None) -> int:
 
 
 def ensure_shared() -> bool:
+    # Networks first: the shared compose declares devmenu-shared as external, so it must exist before
+    # that compose starts.
+    if CFG.shared_containers:
+        existing = set(run(["docker", "network", "ls", "--format", "{{.Name}}"]).stdout.split())
+        for net in contract_networks():
+            if net not in existing and run(["docker", "network", "create", net]).returncode == 0:
+                console.print("[dim]" + tr("Shared infrastructure: {what}", what=done_text(("create", net))) + "[/]")
     ok = start_shared()
     if ok:
         for err in apply_contract():
@@ -1680,7 +1717,7 @@ def fix_wizard(projects: list[Project]) -> None:
         console.print(tr("No shared infrastructure in the config: run devmenu init"))
     else:
         aliases, legacy = dict(CFG.shared_aliases), list(CFG.legacy_networks)
-        known = contract_aliases(services)
+        known = {**contract_state()[2], **contract_aliases(services)}
         hosts: dict[str, set[str]] = {}
         nets: dict[str, set[str]] = {}
         for p in projects:
@@ -1705,7 +1742,7 @@ def fix_wizard(projects: list[Project]) -> None:
                 legacy.append(net)
         if aliases != CFG.shared_aliases or legacy != CFG.legacy_networks:
             save_shared({"aliases": aliases, "legacy_networks": legacy})
-        _, plan = contract_state()
+        _, plan, _ = contract_state()
         if not shared_container_ids():
             console.print(tr("Shared services are not running: devmenu applies the standard on the next up."))
         elif plan:
@@ -1773,10 +1810,15 @@ def doctor(fix: bool = False) -> int:
                 fail(tr("shared.containers not found in {path}: {names}", path=CFG.shared_compose, names=", ".join(unknown)))
             else:
                 ok(tr("Shared infrastructure: {path}", path=CFG.shared_compose))
+            conf = run(["docker", "compose", "-f", str(CFG.shared_compose), "config", "--format", "json"])
+            nets = (json.loads(conf.stdout).get("networks") or {}) if conf.returncode == 0 else {}
+            if any((n or {}).get("name") == CFG.shared_network and not (n or {}).get("external") for n in nets.values()):
+                warn(tr("{path}: declare the network {net} as external: true, or compose and devmenu will both try to own it",
+                        path=CFG.shared_compose, net=CFG.shared_network))
     for name, running in shared_status().items():
         if not running:
             warn(tr("Shared service {name} is not running", name=name))
-    ids, plan = contract_state() if CFG.shared_containers else ({}, [])
+    ids, plan, live_aliases = contract_state() if CFG.shared_containers else ({}, [], {})
     for step in plan:
         warn(tr("Standard: {what} (fixed by devmenu doctor --fix or by the next up)", what=plan_text(step)))
     if ids and not plan:
@@ -1815,9 +1857,13 @@ def doctor(fix: bool = False) -> int:
                 if net not in networks and net not in contract_networks():
                     fail(tr("{name}: external network {net} does not exist (docker network create {net})",
                             name=p.name, net=net))
-        known = contract_aliases(CFG.shared_containers)
+        known = {**live_aliases, **contract_aliases(CFG.shared_containers)}
         for svc, var, host in p.hosts:
-            if host in STANDARD_HOSTS and host not in known:
+            if is_ip(host):
+                warn(tr("{name}: {service} {var} is the address {host}: it exists on one machine only, use a host name",
+                        name=p.name, service=svc, var=var, host=host))
+                problems += 1
+            elif host in STANDARD_HOSTS and host not in known:
                 warn(tr("{name}: {service} needs the host {host} ({var}), no shared service answers to it",
                         name=p.name, service=svc, host=host, var=var))
                 problems += 1
